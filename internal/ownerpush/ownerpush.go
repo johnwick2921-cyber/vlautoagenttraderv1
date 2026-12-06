@@ -45,6 +45,12 @@
 //     many alerts failed, how many were withdrawn as no longer current.
 //   - no secrets: text is scrubbed of long token-like runs and key=value
 //     credentials, and capped at maxTextRunes.
+//
+// TRADE messages are not ops alerts and never ride this channel (2026-11-28):
+// a position opened / added to / partly closed / closed is announced by
+// internal/tradealert, which has its own queue, worker and budget
+// (<=200/hour), so trade traffic can neither use up the budgets above nor
+// sit in this queue ahead of a P0. It reuses only Scrub and ErrNotBound.
 package ownerpush
 
 import (
@@ -133,11 +139,20 @@ func Limits() string {
 var p0KindPrefixes = []string{
 	"feed-down", "feed-still-down", "feed-back",
 	"data_truth_", "data-paused-", "data-still-paused-", "data-resumed-",
-	"trader_down", "dead_man", "unprotected_position", "protection_",
+	"trader_down", "dead_man", "unprotected_position", "protection_", "own_reverse",
 	"position_close_rejected", "stop-move-not-applied",
 	"ai-payment", "ai-still-down", "ai-back", "ai-failing",
 	"daily-loss", "untracked-position", "trader_panic", "goroutine_panic",
 	"boot", "push-outage",
+	// fix/nt8-link-down-alert-1129: the NT8 TCP link down on a calendar-closed
+	// day the weekly schedule calls open (11-25/26: 23 h silent).
+	"nt8-link-down",
+	// Real NT8 account (2026-11-29): confirmed / entries off / entry refused.
+	"real-account-",
+	// fix/nt8-autostart-1205: the updater's NT8 watchdog (internal/nt8watchlog) —
+	// NinjaTrader closed and started again, could not be started, open but not
+	// connected, and the recovery_needed Update that cleared itself.
+	"nt8-started", "nt8-start-failed", "nt8-not-connected", "nt8-recovered",
 }
 
 // IsP0Key reports whether an owner-push key is a P0 kind (see p0KindPrefixes).
@@ -797,6 +812,33 @@ func Retry() int {
 	p := def
 	defMu.RUnlock()
 	return p.Retry()
+}
+
+// Spoken reports whether a key has been spoken for on the process default
+// (pushed, in flight, held for a retry, or withdrawn by Cancel) — round 2 of
+// fix/nt8-autostart-1205: the nt8 watchdog's pump asks it so one outage gets one
+// P0. No default = false.
+func Spoken(key string) bool {
+	defMu.RLock()
+	p := def
+	defMu.RUnlock()
+	return p.Spoken(key)
+}
+
+// Spoken is the method behind the package Spoken.
+func (p *Pusher) Spoken(key string) bool {
+	if p == nil || key == "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, ok := p.seen[key]; ok {
+		return true
+	}
+	if _, ok := p.inflight[key]; ok {
+		return true
+	}
+	return p.isHeldLocked(key)
 }
 
 // Cancel withdraws a held message on the process default. No default = no-op.

@@ -28,7 +28,9 @@ const (
 )
 
 // addonDocsDir resolves VL_NT8_DOCS_DIR, else addonbuild.Detect() (the single
-// /mnt/c/Users/*/Documents/NinjaTrader 8 with bin/Custom; >1 refuses naming them).
+// NT8 Documents folder with bin/Custom, from /mnt/c/Users/*/Documents/NinjaTrader 8
+// and the OneDrive-redirected nt8OneDriveGlob, /mnt/c/Users/*/OneDrive/*/NinjaTrader 8;
+// none refuses naming the globs it searched; >1 refuses naming the folders).
 func addonDocsDir() (string, error) {
 	if v := strings.TrimSpace(os.Getenv("VL_NT8_DOCS_DIR")); v != "" {
 		return v, nil
@@ -85,9 +87,11 @@ func (w *Worker) addonConfig(j updaterjob.Job) (addonbuild.Config, error) {
 	}, nil
 }
 
-// stepAddonBuild compiles the release's ninjascript/*.cs into VL.AddOn.dll. A
-// build error refuses the update BEFORE any hold, kill or place — the page
-// shows the compiler error. A release whose signed manifest lists no
+// stepAddonBuild compiles the release's ninjascript/*.cs into VL.AddOn.dll. In an
+// install it runs after the hold, the drain, the gate and the backup (advance): a
+// build error ends reverted_clean, so nothing is installed, killed or placed and
+// the hold already taken is released (stepRevertClean; a release that fails is
+// recovery_needed). The page shows the compiler error. A release whose signed manifest lists no
 // ninjascript/*.cs cannot be compiled from its own unproven sources: refused.
 // A CATCH-UP job builds the VERIFIED installed release's own ninjascript
 // (m355: <VL_RELEASE_DIR>/<running revision>/ninjascript, re-proved through its
@@ -124,6 +128,9 @@ func (w *Worker) stepAddonBuild(ctx context.Context, j updaterjob.Job) stepResul
 		return berr
 	}()
 	ev["dll"], ev["sha256"], ev["built_by"] = res.DllPath, res.Sha256, res.BuiltBy
+	if res.Ps1Error != "" {
+		ev["ps1_error"] = clipText(res.Ps1Error)
+	}
 	out := stepResult{receipts: []Receipt{w.receipt("addon_build", start, ev, err)}, err: err}
 	if err != nil {
 		out.failTo, out.reason = updaterjob.StateRevertedClean, "the AddOn build failed: "+clipText(err.Error())
@@ -199,6 +206,10 @@ func restoreMigratedSources(docsDir, jobID string) {
 	}
 }
 
+// addonPlaceDeferredRunning is the error (and job reason) of a catch-up place deferred
+// because NinjaTrader is running without an AddOn ack (review P2-B).
+const addonPlaceDeferredRunning = "NinjaTrader is running without an AddOn ack: the AddOn place is deferred — nothing was placed (the file NinjaTrader loaded stays); the catch-up is owed again at the next check"
+
 // stepAddonPlace MOVEs the old DLL out, copies the new one in, verifies its
 // sha256. Guard: a first install whose Custom.dll still holds the AddOn type is
 // refused BEFORE anything is placed — the sources are migrated out and the job
@@ -222,6 +233,10 @@ func (w *Worker) stepAddonPlace(ctx context.Context, j updaterjob.Job) stepResul
 	}
 	deferred := false
 	recoveryNeeded := false
+	// failedBackup is the backup a FAILED addonbuild.Place already made (it moved
+	// the old DLL there before the copy failed): recorded with the failure edge so
+	// the revert moves the old DLL back (review P3-4).
+	failedBackup := ""
 	backupDir, err := func() (string, error) {
 		if j.Addon == nil || j.Addon.DllPath == "" || j.Addon.Sha256 == "" {
 			return "", errors.New("addon_place without a built DLL")
@@ -299,9 +314,28 @@ func (w *Worker) stepAddonPlace(ctx context.Context, j updaterjob.Job) stepResul
 		if deferred {
 			return "", nil
 		}
-		// m355 rule 3 — NEVER DOWNGRADE: a catch-up only places a build that
-		// is strictly newer than what the box runs (the ack) or loads (the
-		// placed DLL). Refused here means bin\Custom is untouched.
+		// review P2-B: a catch-up decided with NinjaTrader closed (no ack) and no
+		// one-time move owed re-checks NOW whether NinjaTrader is running. Running
+		// without an ack (opened since, its AddOn not linked), it has loaded — or is
+		// loading — the CURRENT file: placing under it would leave a file it never
+		// loaded, and a later ack from the old DLL could be taken for the new one.
+		// DEFER: nothing is placed, the job ends reverted_clean, and the catch-up is
+		// owed again at the next check. A failed read fails closed the same way.
+		catchupClosedPlace := j.Catchup && !j.CatchupNT8Open && !migrate
+		if catchupClosedPlace {
+			running, rerr := newNT8Restart(w.winSeam(), addonExe(), w.host.Sleep).isRunning(ctx)
+			if rerr != nil {
+				ev["place_deferred"] = "the NinjaTrader running check failed"
+				return "", fmt.Errorf("whether NinjaTrader is running could not be read before the place (nothing placed; the catch-up is owed again): %w", rerr)
+			}
+			if running {
+				ev["place_deferred"] = "NinjaTrader is running without an AddOn ack"
+				return "", errors.New(addonPlaceDeferredRunning)
+			}
+		}
+		// m355 rule 3 — NEVER DOWNGRADE: a catch-up does not place a build that
+		// is older than what the box runs (the ack) or loads (the placed DLL);
+		// an EQUAL one is placed. Refused here means VL.AddOn.dll is not touched.
 		if j.Catchup {
 			if derr := w.catchupNeverDowngrade(ctx, cfg.DocsDir, w.wantAddonBuild(j)); derr != nil {
 				return "", derr
@@ -309,6 +343,10 @@ func (w *Worker) stepAddonPlace(ctx context.Context, j updaterjob.Job) stepResul
 		}
 		b, err := addonbuild.Place(cfg, j.Addon.DllPath, j.Addon.Sha256, j.JobID)
 		if err != nil {
+			if b != "" {
+				failedBackup = b
+				ev["backup_dir"] = b
+			}
 			return "", fmt.Errorf("addon place: %w", err)
 		}
 		ev["backup_dir"] = b
@@ -331,6 +369,21 @@ func (w *Worker) stepAddonPlace(ctx context.Context, j updaterjob.Job) stepResul
 				return "", verr
 			}
 		}
+		// final review P3-1: the NinjaTrader program version the file was placed
+		// under. The placed-by-a-job rule and a past job's proof count only under the
+		// SAME version (read again at that check); an unreadable version is recorded
+		// as such and never counts. Never fails the step.
+		if v, verr := w.readNT8Version(); verr == nil {
+			ev["nt8_version"] = v
+		} else {
+			ev["nt8_version_error"] = clipText(verr.Error())
+		}
+		if catchupClosedPlace {
+			// placed with NinjaTrader closed: record that closure for the new
+			// bytes (a fresh running check), so the ack of the NT8 started next
+			// can prove them. Never fails the step.
+			w.observeNT8ClosedNow(ctx, "job "+j.JobID+" addon_place")
+		}
 		return b, nil
 	}()
 	res := stepResult{receipts: []Receipt{w.receipt("addon_place", start, ev, err)}, err: err}
@@ -339,6 +392,14 @@ func (w *Worker) stepAddonPlace(ctx context.Context, j updaterjob.Job) stepResul
 			res.failTo, res.reason = updaterjob.StateRecoveryNeeded, "the AddOn place failed and the unverified DLL was moved aside: "+clipText(err.Error())
 		} else {
 			res.failTo, res.reason = updaterjob.StateRevertedClean, "the AddOn place failed: "+clipText(err.Error())
+		}
+		if failedBackup != "" {
+			res.failSet = func(k *updaterjob.Job) {
+				if k.Addon == nil {
+					k.Addon = &updaterjob.AddonState{}
+				}
+				k.Addon.BackupDir = failedBackup
+			}
 		}
 		return res
 	}
@@ -412,10 +473,7 @@ func (w *Worker) migrateRebuildPlaceWhileClosed(ctx context.Context, j updaterjo
 		if isRegularFile(customBackup) {
 			_ = os.Rename(customBackup, filepath.Join(customDir, "NinjaTrader.Custom.dll"))
 		}
-		addonBackup := filepath.Join(backupRoot, addonDllName)
-		if isRegularFile(addonBackup) {
-			_ = os.Rename(addonBackup, filepath.Join(customDir, addonDllName))
-		}
+		restoreAddonBackup(backupRoot, filepath.Join(customDir, addonDllName))
 		if matches, _ := filepath.Glob(filepath.Join(backupRoot, "migrated-sources", "*")); len(matches) > 0 {
 			for _, m := range matches {
 				_ = os.Rename(m, filepath.Join(customDir, "AddOns", filepath.Base(m)))
@@ -464,13 +522,15 @@ func (w *Worker) migrateRebuildPlaceWhileClosed(ctx context.Context, j updaterjo
 	abak, perr2 := addonbuild.Place(cfg, j.Addon.DllPath, j.Addon.Sha256, j.JobID)
 	if perr2 != nil {
 		// addonbuild.Place may have moved the old AddOn to the deterministic
-		// backup before failing: restore it. If there was no old AddOn, the
-		// failed new copy must be MOVED aside (never deleted) so a rollback
-		// does not double-load it.
+		// backup before failing: restore it — never renamed over a file in
+		// place (final review P3-3: a refusal that moved nothing, or a file that
+		// appeared during the place, is MOVED aside first). If there was no old
+		// AddOn, the failed new copy must be MOVED aside (never deleted) so a
+		// rollback does not double-load it.
 		addonBackup := filepath.Join(backupRoot, addonDllName)
 		switch {
 		case isRegularFile(addonBackup):
-			_ = os.Rename(addonBackup, destAddon)
+			restoreAddonBackup(backupRoot, destAddon)
 		case !hadOldAddon:
 			rejected := filepath.Join(backupRoot, "rejected-addon")
 			if err := os.MkdirAll(rejected, 0o755); err == nil {
@@ -482,6 +542,37 @@ func (w *Worker) migrateRebuildPlaceWhileClosed(ctx context.Context, j updaterjo
 	}
 	ev["backup_dir"] = abak
 	return nil
+}
+
+// restoreAddonBackup moves the job's AddOn backup (<backupRoot>/VL.AddOn.dll) back to
+// dest, best-effort, NEVER renaming over a file (final review P3-3, as AddonRestore):
+// a file at dest — one a refused place left where it was, or one that appeared — is
+// first MOVED aside into backupRoot under a name no earlier move holds; when it cannot
+// be moved aside, the backup stays where it is and dest is left untouched.
+func restoreAddonBackup(backupRoot, dest string) {
+	backup := filepath.Join(backupRoot, addonDllName)
+	if !isRegularFile(backup) {
+		return
+	}
+	if _, err := os.Lstat(dest); err == nil {
+		aside := ""
+		for n := 1; n < 1000; n++ {
+			name := addonDllName + ".displaced"
+			if n > 1 {
+				name += "." + strconv.Itoa(n)
+			}
+			if _, lerr := os.Lstat(filepath.Join(backupRoot, name)); errors.Is(lerr, os.ErrNotExist) {
+				aside = filepath.Join(backupRoot, name)
+				break
+			}
+		}
+		if aside == "" || os.Rename(dest, aside) != nil {
+			return
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	_ = os.Rename(backup, dest)
 }
 
 // isRegularFile reports whether p is an existing regular file.
@@ -632,6 +723,10 @@ func (w *Worker) stepNT8Restart(ctx context.Context, j updaterjob.Job) stepResul
 			}
 			ev["migration"] = "rebuilt"
 		}
+		// review P2-B: NinjaTrader is fully exited and the placed file is final:
+		// record that closure for its bytes, so the reconnect's ack (from the NT8
+		// started next) can prove them. Never fails the step.
+		w.observeNT8ClosedNow(ctx, "job "+j.JobID+" nt8_restart")
 		if err := w.startAndVerifyNT8(ctx, r, ev); err != nil {
 			nt8Down = true
 			return err
@@ -688,9 +783,15 @@ func (w *Worker) stepAddonReconnect(ctx context.Context, j updaterjob.Job) stepR
 		wantBuild = j.NT8.ManifestBuildID
 	}
 	oldSeq := j.Addon.OldAcceptSeq
+	var acked *AckView   // the ack that proved the reconnect
+	var readAt time.Time // when it was read (the updater's clock, before the read)
+	// fix/nt8-autostart-1205: NinjaTrader closed (crashed) while we wait for its
+	// ack is started ONCE, and the wait goes on instead of failing on "no ack".
+	aw := w.newAckWait(j.JobID, "addon_reconnect", ev)
 	err := func() error {
 		deadline := w.host.Now().Add(nt8ReconnectWait)
 		for {
+			readAt = w.host.Now() // BEFORE the read (noteAddonAck's receipt time errs early)
 			m, merr := w.app.Maintenance(ctx)
 			if merr != nil {
 				return fmt.Errorf("maintenance read: %w", merr)
@@ -698,7 +799,13 @@ func (w *Worker) stepAddonReconnect(ctx context.Context, j updaterjob.Job) stepR
 			if a := m.AddonAck; a != nil {
 				ev["acked_build_id"], ev["acked_accept_seq"] = a.BuildID, strconv.FormatUint(a.AcceptSeq, 10)
 				if a.AcceptSeq > oldSeq && wantBuild != "" && a.BuildID == wantBuild {
+					acked = a
 					return nil
+				}
+			}
+			if aw.check(ctx) {
+				if d := w.host.Now().Add(nt8ReconnectWait); d.After(deadline) {
+					deadline = d
 				}
 			}
 			if !w.host.Now().Before(deadline) {
@@ -712,7 +819,13 @@ func (w *Worker) stepAddonReconnect(ctx context.Context, j updaterjob.Job) stepR
 	res := stepResult{receipts: []Receipt{w.receipt("addon_reconnect", start, ev, err)}, err: err}
 	if err != nil {
 		res.failTo, res.reason = updaterjob.StateRollingBack, "the AddOn reconnect timed out: "+clipText(err.Error())
+		return res
 	}
+	// The reconnect acked the expected build on a NEW connection: offer that ack as
+	// proof for the placed file (recorded only when the file embeds that build and
+	// the ack was received after NinjaTrader was seen closed with these bytes — the
+	// restart step records that moment right before it starts NinjaTrader).
+	w.noteAddonAck(acked, readAt, "job "+j.JobID+" addon_reconnect")
 	return res
 }
 
@@ -721,34 +834,91 @@ func (w *Worker) stepAddonReconnect(ctx context.Context, j updaterjob.Job) stepR
 const rollbackAddonDown = "NinjaTrader did not come back after the rollback — open NinjaTrader and check it is logged in"
 
 // verifyRollbackAddon (F2, release #34) proves, after the rollback's second
-// restart, that the AddOn came back on the OLD install's AddOn build over a NEW
-// accept_seq. It is bounded at nt8ReconnectWait (the same 5 minutes as the
-// forward reconnect). A timeout is never a silent pass: the caller ends
-// recovery_needed — never rolled_back + "trading normal" while the AddOn is
-// down.
-func (w *Worker) verifyRollbackAddon(ctx context.Context, j updaterjob.Job) error {
-	oldSeq := uint64(0)
-	if j.Addon != nil {
-		oldSeq = j.Addon.OldAcceptSeq
+// restart, that the AddOn came back on the OLD install's AddOn build. It is
+// bounded at nt8ReconnectWait (the same 5 minutes as the forward reconnect). A
+// timeout is never a silent pass: the caller ends recovery_needed — never
+// rolled_back + "trading normal" while the AddOn is down.
+//
+// fix/nt8-autostart-1205 round 2 (P1-1): the proof NO LONGER compares accept_seq
+// numbers. j.Addon.OldAcceptSeq was read from the PRE-update bot process, and the
+// rollback killed and relaunched the bot — whose accept_seq counter starts at 0
+// again (provider/ninjatrader/maintenance_wire.go). On 2026-12-05 the old AddOn
+// came back to the relaunched bot as accept_seq 1, the pre-update connection
+// had been 1, and `1 > 1` ended recovery_needed for ever. The proof is now
+// rollbackAckProof: THIS job's held ack, on the old build, received AFTER the
+// rollback's NinjaTrader restart began (restartedAt), with /api/health serving
+// the pre-update build.
+func (w *Worker) verifyRollbackAddon(ctx context.Context, j updaterjob.Job, restartedAt time.Time) error {
+	return w.verifyRollbackAddonEv(ctx, j, map[string]string{}, restartedAt)
+}
+
+// rollbackOldBuild is the OLD install's AddOn build: what the AddOn actually
+// acked at the park, else the build the old install's own ninjascript declares.
+func rollbackOldBuild(j updaterjob.Job) string {
+	if j.NT8 == nil {
+		return ""
 	}
-	// The OLD install's AddOn build: what the AddOn actually acked at the park,
-	// else the build the old install's own ninjascript declares.
-	oldBuild := ""
-	if j.NT8 != nil {
-		oldBuild = j.NT8.AckedBuildID
-		if oldBuild == "" {
-			oldBuild = j.NT8.OldInstallBuildID
-		}
+	if j.NT8.AckedBuildID != "" {
+		return j.NT8.AckedBuildID
+	}
+	return j.NT8.OldInstallBuildID
+}
+
+// rollbackAckProof is "" when ack proves the OLD AddOn is back for this job:
+// it acks THIS job's hold (ackFor: held, this job id, fresh), it runs the old
+// build (an empty oldBuild — a job without the NT8 facts — accepts any build, as
+// before), and it was received after restartedAt (its monotonic age is no older
+// than the time since the restart began — the same one-clock rule boot_verify
+// uses against WatchSince). Never an accept_seq comparison: the counter is per
+// bot process and the rollback restarts the bot.
+func rollbackAckProof(a *AckView, jobID, oldBuild string, restartedAt, now time.Time) string {
+	if b := ackFor(a, jobID); b != "" {
+		return b
+	}
+	if oldBuild != "" && a.BuildID != oldBuild {
+		return fmt.Sprintf("addon_ack: the AddOn runs build %q, want the previous build %q", a.BuildID, oldBuild)
+	}
+	if restartedAt.IsZero() {
+		return "addon_ack: no NinjaTrader restart time on file to prove the ack against"
+	}
+	if since := now.Sub(restartedAt); time.Duration(a.AgeMs)*time.Millisecond > since {
+		return fmt.Sprintf("addon_ack: received %d ms ago — before the rollback's NinjaTrader restart began (%s ago)", a.AgeMs, since.Truncate(time.Millisecond))
+	}
+	return ""
+}
+
+// verifyRollbackAddonEv is verifyRollbackAddon recording into ev (the rollback's
+// receipt): fix/nt8-autostart-1205 starts a NinjaTrader that is NOT running
+// once inside this wait and extends it, instead of ending recovery_needed.
+func (w *Worker) verifyRollbackAddonEv(ctx context.Context, j updaterjob.Job, ev map[string]string, restartedAt time.Time) error {
+	oldBuild := rollbackOldBuild(j)
+	preSHA := ""
+	if j.Install != nil {
+		preSHA = j.Install.SHA
 	}
 	deadline := w.host.Now().Add(nt8ReconnectWait)
+	aw := w.newAckWait(j.JobID, "addon_rollback_reconnect", ev)
 	for {
 		m, merr := w.app.Maintenance(ctx)
 		if merr != nil {
 			return fmt.Errorf("maintenance read: %w", merr)
 		}
-		if a := m.AddonAck; a != nil {
-			if a.AcceptSeq > oldSeq && (oldBuild == "" || a.BuildID == oldBuild) {
-				return nil
+		why := rollbackAckProof(m.AddonAck, j.JobID, oldBuild, restartedAt, w.host.Now())
+		if why == "" && preSHA != "" {
+			if h, herr := w.app.Health(ctx); herr != nil || !revisionsAgree(h, preSHA) {
+				why = fmt.Sprintf("health serves %q, not the pre-update %s", h, preSHA)
+			}
+		}
+		if why == "" {
+			a := m.AddonAck
+			ev["acked_build_id"], ev["acked_age_ms"] = a.BuildID, strconv.FormatInt(a.AgeMs, 10)
+			ev["acked_accept_seq"] = strconv.FormatUint(a.AcceptSeq, 10) + " (informational: per bot process, never compared)"
+			return nil
+		}
+		ev["last_wait"] = clipText(why)
+		if aw.check(ctx) {
+			if d := w.host.Now().Add(nt8ReconnectWait); d.After(deadline) {
+				deadline = d
 			}
 		}
 		if !w.host.Now().Before(deadline) {
@@ -759,3 +929,4 @@ func (w *Worker) verifyRollbackAddon(ctx context.Context, j updaterjob.Job) erro
 		}
 	}
 }
+

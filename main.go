@@ -19,8 +19,10 @@ import (
 	"vl/config"
 	"vl/crypto"
 	"vl/expectancy"
+	"vl/internal/nt8watchlog"
 	"vl/internal/ownerpush"
 	"vl/internal/retention"
+	"vl/internal/tradealert"
 	"vl/kernel"
 	"vl/logger"
 	"vl/manager"
@@ -439,10 +441,32 @@ func main() {
 	if !cfg.IsFriendInstance() {
 		ownerPushBootInfo = ownerpush.Start(func(text string) error { return telegram.NotifyOwner(st, text) }, cfg.DBPath+".ownerpush.json")
 		logger.Infof("📣 owner push: ops alerts (feed down/back, trader down, protection, unfillable bar hole, refused exits/stops, a trader refused at boot, boot) -> the owner's bound Telegram chat · outbound only · %s · deduped per episode · failed sends retried with backoff · %s · no-op when no chat is bound", ownerpush.Limits(), ownerpush.OutagePolicy())
+		// Trade alerts (owner order 2026-11-28): one message per committed fill
+		// change of a trader_positions row (opened / added / partly closed /
+		// closed). A SEPARATE channel - own queue, worker and budget - so it never
+		// takes an ops slot or delays an ops P0. Wired before the traders load so
+		// a fill applied during load is announced. TRADE_ALERTS=off and the
+		// per-trader switch are read per event; the line below is READ state.
+		tradealert.Wire(st, func(text string) error { return telegram.NotifyOwnerTrade(st, text) })
+		logger.Infof("📨 trade alerts: %s", tradealert.BootLine(st))
+		// fix/nt8-autostart-1205: the updater worker starts NinjaTrader when it is
+		// closed (and says when it cannot, or when NT8 runs unconnected); it has no
+		// Telegram, so it appends its events to a ledger this pump pushes from.
+		nt8Ledger := nt8watchlog.Path(filepath.Dir(cfg.DBPath))
+		// round 2 (P3-4): an "AddOn link down" event for a spell the bot's own
+		// nt8-link-down P0 already reported is not pushed again (one P0 per outage).
+		nt8watchlog.Pump(context.Background(), nt8Ledger, nt8watchlog.SuppressSuperseded(ownerpush.Push, ownerpush.Spoken, logger.Infof), time.Now, 30*time.Second, logger.Infof)
+		logger.Infof("🔁 nt8 watchdog pushes: %s -> owner push (kinds %s, %s, %s, %s) · every 30s · events older than %s are not pushed", nt8Ledger,
+			nt8watchlog.KindStarted, nt8watchlog.KindStartFailed, nt8watchlog.KindNotConnected, nt8watchlog.KindRecovered, nt8watchlog.MaxAge)
+	} else {
+		logger.Infof("📨 trade alerts: trade_alerts=off (friend instance - no Telegram)")
 	}
 	if err := traderManager.LoadTradersFromStore(st); err != nil {
 		logger.Fatalf("❌ Failed to load traders: %v", err)
 	}
+	// REAL ACCOUNT (2026-11-29): READ state — the kill switch (ships OFF; real
+	// entries need VL_REAL_ACCOUNTS=on) and the owner's stored confirmations.
+	logger.Infof("💵 real accounts: %s", trader.RealAccountsBootLine(st))
 
 	// Display loaded trader information
 	traders, err := st.Trader().List("default")
@@ -832,6 +856,10 @@ func main() {
 	// DESIGN: a resolved "entry-oco=own" here would be a Go constant claiming
 	// the AddOn's behaviour (A11/A24).
 	logger.Infof("🧷 %s", trader.BracketsBootLine(nil, false, "", 0))
+	// LOOK TWICE (2026-11-24) — READ from PROTECTION_CONFIRM_MS.
+	logger.Infof("🧷 %s", trader.ProtectionConfirmBootLine())
+	// OWN REVERSE (look twice C) — READ from OWN_REVERSE.
+	logger.Infof("🔁 %s", trader.OwnReverseBootLine())
 	logger.Infof("🎛 %s", kernel.EntryLawBootLedger(nil)) // P1.4 (ledger-close 2026-08-19) — clock-guard block: live host-RTC drift,
 	// guard-timer freshness, last resync/check state. Log-only, best-effort.
 	kernel.LogClockGuardBoot()

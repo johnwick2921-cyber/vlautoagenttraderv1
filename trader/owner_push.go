@@ -50,6 +50,19 @@ const alertKindStopMoveNotApplied = "stop-move-not-applied"
 // day-plan state.
 const alertKindProtectionUnverified = "protection_unverified"
 
+// alertKindProtectionHeld - look twice (2026-11-24): the reconciler sees a naked
+// position but may not act yet (the evidence never settled for 35 s, or our own
+// ledger says that position just closed). The owner must look.
+const alertKindProtectionHeld = "protection_held"
+
+// alertKindProtectionTwoRows - look twice (2026-11-24): NT8 reports two rows of
+// one symbol and side (two contract months); the wire carries no month.
+const alertKindProtectionTwoRows = "protection_two_rows"
+
+// alertKindOwnReverse - look twice C (2026-11-24): an exit filled more contracts
+// than were open and NT8 now holds the opposite side (11-19: -1207.00).
+const alertKindOwnReverse = "own_reverse"
+
 // ownerPushClock is the instant the feed-down CME-open leg is judged at; a var
 // so the pins are not hostage to the wall clock (the CME daily break / weekend
 // would otherwise make a green test red).
@@ -69,8 +82,12 @@ func ownerPushKind(level, kind string) bool {
 		"protection_pending_stuck",
 		"protection_over_covered",
 		alertKindProtectionUnverified, // m469: a position open and its protection unreadable for too long
+		alertKindProtectionHeld,       // look-twice: naked, and held for 35 s / our own ledger says it closed
+		alertKindProtectionTwoRows,    // look-twice: two contract months of one symbol and side
+		alertKindOwnReverse,           // look-twice: our own close opened a reverse position
 		alertKindCloseRejected,
 		alertKindStopMoveNotApplied,
+		alertKindNT8LinkDown, // NT8 TCP link down on a calendar-closed day the weekly schedule calls open
 		// m469: the 11-03..11-06 402 outage never reached the owner. The AI
 		// outage, the daily-loss trip, an untracked live position and a panic
 		// (the trader is frozen for new entries) are all "the bot cannot trade".
@@ -79,10 +96,17 @@ func ownerPushKind(level, kind string) bool {
 		"daily-loss",
 		"untracked-position",
 		"trader_panic",
-		"goroutine_panic":
+		"goroutine_panic",
+		// Real account (2026-11-29): confirmed, entries stopped, entry refused.
+		alertKindRealOn, alertKindRealOff, alertKindRealRefused:
 		return level == "P0"
 	case alertKindBarHoleUnfilled:
 		return true
+	case alertKindRealCalendar:
+		// Final review P3-5: the real-account calendar refusal is by design,
+		// so it is an INFO push — P2 only, and the alert's event id
+		// (account|CT day) makes it at most one per account per CT day.
+		return level == "P2"
 	}
 	return false
 }
@@ -92,7 +116,7 @@ func ownerPushKind(level, kind string) bool {
 // the same episode, but the owner is told once. The rest are per-trader facts.
 func ownerPushKey(a *store.AlertDB) string {
 	switch a.Kind {
-	case "feed-down", alertKindBarHoleUnfilled:
+	case "feed-down", alertKindBarHoleUnfilled, alertKindNT8LinkDown:
 		return a.Kind + "|" + a.EventID
 	}
 	return a.Kind + "|" + a.TraderID + "|" + a.EventID
@@ -106,6 +130,8 @@ func (at *AutoTrader) maybeOwnerPush(a *store.AlertDB, now time.Time) {
 	}
 	// Feed-down is only news while CME is open: the weekend / daily break is
 	// not an outage (checkFeedDown already gates on it; this is the second leg).
+	// nt8-link-down is deliberately NOT gated here: it exists exactly for the
+	// calendar-closed day (its producer applies the weekly-schedule rule).
 	if a.Kind == "feed-down" && !kernel.IsCMEOpen(now) {
 		return
 	}
@@ -113,7 +139,7 @@ func (at *AutoTrader) maybeOwnerPush(a *store.AlertDB, now time.Time) {
 	if b := strings.TrimSpace(a.Body); b != "" {
 		text += "\n" + b
 	}
-	if a.Kind != "feed-down" && a.Kind != alertKindBarHoleUnfilled && a.TraderID != "" {
+	if a.Kind != "feed-down" && a.Kind != alertKindBarHoleUnfilled && a.Kind != alertKindNT8LinkDown && a.TraderID != "" {
 		text += "\n(trader " + at.ownerPushTraderLabel() + ")"
 	}
 	// m438: the trader ids on this box are 65-74 characters, which Scrub (rightly)

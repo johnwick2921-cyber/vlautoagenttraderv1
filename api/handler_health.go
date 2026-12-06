@@ -11,6 +11,7 @@ import (
 	"vl/config"
 	"vl/internal/datatruth"
 	"vl/internal/ownerpush"
+	"vl/internal/tradealert"
 	"vl/kernel"
 	ntwire "vl/provider/ninjatrader"
 	"vl/telemetry"
@@ -50,6 +51,10 @@ func (s *Server) handleHealth(c *gin.Context) {
 	type nt8Info struct {
 		Link       string `json:"link"`
 		FeedStatus string `json:"feed_status"`
+		// LinkDownSince (fix/nt8-autostart-1205 round 2) is the NT8 link-down
+		// spell start the nt8-link-down P0 keys on (RFC3339, absent while the
+		// link is up): the updater's watchdog names the same outage with it.
+		LinkDownSince string `json:"link_down_since,omitempty"`
 		// FeedMode is the broker market-data mode from the feed_status frame:
 		// "realtime" | "delayed" | "unknown". "" is projected to "unknown" —
 		// a missing mode is NEVER reported as realtime (P0 feed freshness).
@@ -87,6 +92,11 @@ func (s *Server) handleHealth(c *gin.Context) {
 			}
 			if st := at.HealthFeedStatus(); st != "" {
 				info.FeedStatus = st
+			}
+			if info.Link == "down" {
+				if since, ok := at.HealthLinkDownSince(); ok {
+					info.LinkDownSince = since.UTC().Format(time.RFC3339)
+				}
 			}
 			// P0 feed freshness — broker mode, never fabricated realtime.
 			info.FeedMode = "unknown"
@@ -366,6 +376,12 @@ func (s *Server) handleHealth(c *gin.Context) {
 			"feed_still_down":   telemetry.FeedStillDownReminders(),
 			"data_still_paused": telemetry.DataStillPausedReminders(),
 		}
+	}
+	// Trade alerts (2026-11-28): the trade channel's own counters (sent / failed /
+	// dropped / skipped per switch). ABSENT when no notifier runs (a friend
+	// instance) - never a fabricated 0.
+	if ts, ok := tradealert.StatsSnapshot(); ok {
+		body["trade_alerts"] = ts
 	}
 	// m467: the bar-repair driver (below the hole threshold). READ values;
 	// ABSENT when no driver is wired (no store) - never a fabricated empty list.

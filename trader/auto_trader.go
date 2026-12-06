@@ -192,10 +192,15 @@ func (at *AutoTrader) deadManEscalate(now time.Time) {
 	}
 	at.deadMan.markStuckAlerted()
 	episode := fmt.Sprintf("%d", esc.BlockedSinceMs)
-	at.emitAlert("P0", "dead_man_reconcile_stuck", "deadman-stuck-"+at.id+"-"+episode,
-		"dead-man reconcile stuck — NEW entries blocked",
-		fmt.Sprintf("trader %s: entries blocked since %s (%d consecutive failed reconcile probes) — an order snapshot may have stopped arriving; manage by hand",
-			at.id, kernel.ClockCT(time.UnixMilli(esc.BlockedSinceMs)), esc.FailedProbes))
+	title := "dead-man reconcile stuck — NEW entries blocked"
+	body := fmt.Sprintf("trader %s: entries blocked since %s (%d consecutive failed reconcile probes) — an order snapshot may have stopped arriving; manage by hand",
+		at.id, kernel.ClockCT(time.UnixMilli(esc.BlockedSinceMs)), esc.FailedProbes)
+	// Fix A' (fix/nt8-link-down-alert-1129): with the NT8 TCP link DOWN the
+	// cause is the link, not a snapshot (11-25: NT8 was simply not open).
+	if t, b, down := at.deadManLinkDownWording(time.UnixMilli(esc.BlockedSinceMs)); down {
+		title, body = t, b
+	}
+	at.emitAlert("P0", "dead_man_reconcile_stuck", "deadman-stuck-"+at.id+"-"+episode, title, body)
 }
 
 // HealthDeadMan is the /api/health `dead_man` field for THIS trader (READ
@@ -676,10 +681,6 @@ type AutoTrader struct {
 	// mutates the evaluator's maps — N11 (DS-104). One mutex, both callers.
 	mentorEvalMu       sync.Mutex
 	mentorFinalArrival atomic.Int64 // ms — when the FINAL frame hit the sink
-	// mentorEarlyFinalLogged (EX-13): the open of the last final-labelled tail
-	// bar the bar-close guard dropped and WARNed ([0] 1m, [1] 5m) — one WARN
-	// and one count per bar, not one per event pass.
-	mentorEarlyFinalLogged [2]atomic.Int64
 	// MENTOR B20 — the chosen exit branch per open position (keyed by side:
 	// "long"/"short"), set at placement from the entry-time fork (A/B/C/swing)
 	// and switched to C by a confluence upgrade. The P1 exit loop drives the
@@ -818,10 +819,20 @@ type AutoTrader struct {
 	feedDownLastEpisode string
 	feedDownReminded    int
 	feedDownReminderKey string
-	feedLagMu           sync.Mutex
-	feedLagEnteredAt    time.Time // zero = outside the band
-	feedLagSaid         bool      // the WARN already fired for this episode
-	feedLagActive       bool      // the band is active right now (dashboard line)
+	linkDownEpisode     string // fix/nt8-link-down-alert-1129: the nt8-link-down spell this trader raised on a calendar-closed day ("" outside one; feedEpisodeMu)
+	// integ P2-1 (2026-11-29): the spell's only follow-ups — the pre-open
+	// reminder (NextCMEOpen − linkDownPreOpenLead) and the holding reminder —
+	// each at most once per spell (feedEpisodeMu).
+	linkDownPreOpenSent bool
+	linkDownHoldSent    bool
+	// integ P3-2: when a CME close took over a running FEED DOWN spell — a link
+	// down since no later than this is the SAME outage and gets no second P0
+	// (feedEpisodeMu; zero outside a handed-over spell).
+	feedDownHandoverAt time.Time
+	feedLagMu          sync.Mutex
+	feedLagEnteredAt   time.Time // zero = outside the band
+	feedLagSaid        bool      // the WARN already fired for this episode
+	feedLagActive      bool      // the band is active right now (dashboard line)
 	// mentorInvalidLog is the item-18 noise gate (DS-105 replay): the last INFO
 	// emit instant + the suppressed count per LevelKey, so a busy level's
 	// level_invalid logs at most once per 15 minutes while the counter still
@@ -933,6 +944,7 @@ type AutoTrader struct {
 	stopMonitorCtx        context.Context
 	stopMonitorCancel     context.CancelFunc
 	monitorWg             sync.WaitGroup        // Used to wait for monitoring goroutine to finish
+	protectionLooks                             // LOOK TWICE: holds of the protection pass (protection_look_twice.go)
 	kickCh                chan string           // discard-burn/post-exit: one-shot deferred-cycle kicks into the run loop (reason payload)
 	kickPending           atomic.Bool           // at most one kick armed at a time (CAS)
 	skipDodgeOnce         bool                  // a dodge-kicked cycle must not re-dodge at the boundary (run-loop goroutine only)
@@ -1372,6 +1384,9 @@ func NewAutoTrader(config AutoTraderConfig, st *store.Store, userID string) (*Au
 		// W-EXEC-TRUTH W0 (b) — the one entry latch's evidence (book + both
 		// ledgers), wired at construction, before Run.
 		wireNT8EntryLatch(at, nt)
+		// REAL ACCOUNT (2026-11-29) — the real-entry policy, the refusal
+		// notice and the owner's stored confirmation, wired at construction.
+		wireRealAccount(at, nt)
 	}
 	// N4 (release #23): pdVWAP / the prior-day profile read the WHOLE prior
 	// session from the store when the 1m ring holds only its tail.
