@@ -684,3 +684,9 @@ Carve-outs: 20 machine-pinned paths kept (deploy/partner_sync_carveouts).
 Auto-synced to vl tag `v2026.11.17.1` (`e950fb70e4ea4850d8735068fba8601f651c2cde…`). Build commit `2334c3b9336640e81d8088c1115517dfdd913306…` (see deploy/RELEASE).
 AddOn VL_BUILD_ID: 2026-10-22-d
 Carve-outs: 20 machine-pinned paths kept (deploy/partner_sync_carveouts).
+
+## AUTO — partner sync (vl v2026.12.05.1, DS-105 auto-sync, 2026-12-06)
+
+Auto-synced to vl tag `v2026.12.05.1` (`6b1979a20f993a979cd42ab9c1469a9963639b7e…`). Build commit `a3372cff31dfea0cd4f2a5702298ee0593ec96d0…` (see deploy/RELEASE).
+AddOn VL_BUILD_ID: 2026-12-05-b
+Carve-outs: 20 machine-pinned paths kept (deploy/partner_sync_carveouts).
