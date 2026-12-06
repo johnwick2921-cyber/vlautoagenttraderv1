@@ -15,6 +15,7 @@ import (
 
 	"vl/auth"
 	"vl/config"
+	"vl/internal/nt8watchlog"
 	"vl/internal/updateauth"
 	"vl/internal/updatereadiness"
 	"vl/internal/updaterjob"
@@ -25,6 +26,7 @@ import (
 	"vl/provider/ninjatrader"
 	"vl/telemetry"
 	"vl/trader"
+	ntTrader "vl/trader/ninjatrader"
 
 	"github.com/gin-gonic/gin"
 	"github.com/prometheus/client_golang/prometheus"
@@ -593,14 +595,15 @@ func (s *Server) handleUpdatesStatus(c *gin.Context) {
 
 // handleUpdatesReadiness — GET /api/updates/readiness (W-ADDON-ONE-CLICK).
 // Behind the same updates gate as every other route here. Returns the
-// pre-update checklist the page shows BEFORE the owner presses Update, read
-// from the live box (auto-detected NT8 Documents folder, a powershell probe,
+// pre-update checklist for a caller to read BEFORE pressing Update (no page
+// calls it and Update does not read it), read from the live box (auto-detected NT8 Documents folder, a powershell probe,
 // Config.xml, and the AddOns folder). Read-only; never touches the bot or NT8.
 func (s *Server) handleUpdatesReadiness(c *gin.Context) {
 	items := updatereadiness.Check(c.Request.Context(), updatereadiness.Config{
 		Run:        updatereadiness.RunViaExec(10 * time.Second),
 		Accounts:   s.liveAccounts,
 		AddOnBuild: s.liveAddOnBuild,
+		RealFlat:   s.realAccountFlat,
 	})
 	c.JSON(http.StatusOK, gin.H{"items": items})
 }
@@ -634,6 +637,24 @@ func (s *Server) liveAccounts(ctx context.Context) (updatereadiness.AccountsInfo
 		info.Accounts = append(info.Accounts, updatereadiness.Account{Name: a.Name, IsSim: a.IsSim})
 	}
 	return info, nil
+}
+
+// realAccountFlat (2026-11-29) reports that `name` is a trader's
+// owner-confirmed real account binding and NT8 shows it flat with no working
+// orders — the one non-SIM account the readiness accounts item accepts.
+func (s *Server) realAccountFlat(name string) bool {
+	for _, id := range s.traderManager.GetTraderIDs() {
+		at, err := s.traderManager.GetTrader(id)
+		if err != nil || at == nil {
+			continue
+		}
+		if nt, ok := at.GetUnderlyingTrader().(*ntTrader.TCPTrader); ok && nt.BoundAccount() == name {
+			if ok, _ := nt.RealAccountFlatForUpdate(name, id, trader.SnapshotMaxAge()); ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // liveAddOnBuild feeds the readiness "AddOn build in NT8 vs release" item with
@@ -1065,5 +1086,15 @@ func (s *Server) handleUpdatesJob(c *gin.Context) {
 		c.JSON(http.StatusOK, updaterjob.Receipts(j))
 		return
 	}
-	c.JSON(http.StatusOK, updaterjob.View(j))
+	v := updaterjob.View(j)
+	// fix/nt8-autostart-1205: a recovery_needed job whose rollback finished by
+	// itself once NinjaTrader came back on the previous AddOn (the worker's
+	// self-clear, recorded in the nt8 ledger because a finished job file is
+	// immutable) says so in its recovery_reason. Same keys, same shape.
+	if j.State == updaterjob.StateRecoveryNeeded {
+		if e, ok := nt8watchlog.Find(nt8watchlog.Path(trader.MaintenanceDataDir()), nt8watchlog.KindRecovered, "job-"+j.JobID); ok {
+			v.RecoveryReason += nt8watchlog.RecoveredSuffix + e.Text
+		}
+	}
+	c.JSON(http.StatusOK, v)
 }

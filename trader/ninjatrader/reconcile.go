@@ -226,7 +226,7 @@ func (t *TCPTrader) reconcilePositions(traderID, exchangeID, exchangeType string
 		logger.Warnf("ninjatrader/tcp: reconcile list open positions failed: %v", err)
 		return
 	}
-	nowMs := time.Now().UTC().UnixMilli()
+	nowMs := t.server.ReceiptNow().UTC().UnixMilli() // same clock as the positions frame read above
 	if t.flatSince == nil {
 		t.flatSince = make(map[int64]int64)
 	}
@@ -558,7 +558,9 @@ func (t *TCPTrader) reconcilePositions(traderID, exchangeID, exchangeType string
 			}
 		}
 		if manualVerdict {
-			flagAdoptedManual(st, traderID, row.ID, sym, side, qty)
+			if why := t.flagManualUnlessOwnReverse(st, traderID, row.ID, sym, side, qty, avg, firstSeen); why != "" {
+				origin = "UNATTRIBUTED entry kept BOT (" + why + ")" // look-twice C
+			}
 		}
 		logger.Warnf("🧩 reconcile: MATERIALIZED untracked NT8 position %s %s qty=%.0f @ %.2f (acct=%s) — %s now tracked; its close will record real P&L", sym, side, qty, avg, acct, origin)
 		delete(t.untrackedSince, key)

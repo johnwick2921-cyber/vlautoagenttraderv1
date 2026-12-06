@@ -109,6 +109,13 @@ type TCPServer struct {
 	// already running, so a plain field is a data race (-race).
 	acceptClock atomic.Pointer[func() time.Time]
 
+	// receiptClock is a test-only seam for the RECEIVE instant of the frames the
+	// protection evidence is ordered by (order_snapshot, positions, entry
+	// receipts) — spec look-twice 2026-11-24 "use an injectable clock". nil =
+	// time.Now in production. See ReceiptNow. atomic: installed while the read
+	// loop is already running.
+	receiptClock atomic.Pointer[func() time.Time]
+
 	// E7 capability handshake (2026-08-30): the far-side AddOn's build id,
 	// reported on every heartbeat. Empty until the first heartbeat carries it.
 	// Frame types are gated on it (FarSideBuildE7) — an old AddOn that would
@@ -244,6 +251,10 @@ type TCPServer struct {
 	// TCPTrader.GetBalance once the first frame arrives.
 	acctMu       sync.RWMutex
 	acctBalances map[string]AccountBalancePayload // per-account snapshots keyed by account name (Issue 2A)
+	// acctBalancesReceived is each balance frame's LOCAL receipt time (real
+	// account 2026-11-29, review P3-8): the broker-truth loss check refuses a
+	// stale one. Guarded by acctMu, written beside acctBalances.
+	acctBalancesReceived map[string]time.Time
 	// Open-position read-back (positions frame) — per-account CURRENT open
 	// positions reported by the C# AddOn. Replaces the fill-only inference so
 	// GetPositions reflects NT8 truth across account switch-back + manual trades.
@@ -257,6 +268,19 @@ type TCPServer struct {
 	// (symbol, account). Lives on the SERVER so adapter replacement (trader
 	// reload) cannot forget which flat snapshots predate an entry.
 	entryReceipts map[string]*entryReceiptState
+	// exitReceipts (look-twice A) — the exit twin: the receive instant of the
+	// newest EXIT fill per (symbol, account). Evidence only; GetPositions does
+	// not read it. See exit_receipt.go.
+	exitReceipts map[string]*exitReceiptState
+	// positionLevels (look-twice) — account -> symbol|side: a positions frame
+	// written late is told by the smaller one before it. late_frame.go. acctMu.
+	positionLevels map[string]map[string]positionLevel
+	// closeSent / stopSent (look-twice B rule 3) — when WE last sent a
+	// close_position / place_protective_stop per (symbol, account). acctMu.
+	closeSent map[string]time.Time
+	stopSent  map[string]time.Time
+	// ownCloses (look-twice C) — the closes we sent, see own_close_log.go. acctMu.
+	ownCloses map[string][]OwnClose
 
 	// Plan 4 Stage 4 — available accounts discovered by the C# AddOn
 	// (accounts_list frame). Emitted on connect and on account change.
@@ -287,7 +311,8 @@ type TCPServer struct {
 	conn          net.Conn
 	pendingConn   net.Conn // connect-key mode only: the unauthenticated dial
 	lastAckTime   time.Time
-	staleOverride time.Duration // test hook: 0 means use TCPStaleSignalAge
+	hbLink        *heartbeatLink // look-twice B: heartbeat/ack accounting of the PUBLISHED conn (link_probe.go)
+	staleOverride time.Duration  // test hook: 0 means use TCPStaleSignalAge
 
 	// U21 — rate-limit the "connect_key refused" warn to once per peer per
 	// minute (a wrong-key AddOn reconnecting every 5 s must not flood the
@@ -327,6 +352,12 @@ type TCPServer struct {
 	// owner-declared set (never signal-self-registered). Guarded by boundAcctMu.
 	boundAcctMu   sync.Mutex
 	boundAccounts map[string]bool
+
+	// Real NT8 account per trader (2026-11-29, real_account_auth.go): the
+	// owner-confirmed real account set, its seq and the AddOn's ack. Guarded
+	// by realAuthMu (never take connMu while holding it).
+	realAuthMu sync.Mutex
+	realAuth   realAuthState
 }
 
 // pendingOpsCap bounds the echo-verify registry so a run of un-retired ops can never
@@ -831,8 +862,10 @@ func NewTCPServer(logger *slog.Logger) *TCPServer {
 		barCache:              NewBarCache(0),
 		barIngestCh:           make(chan barIngestMsg, ingestQueueCap()),
 		acctBalances:          make(map[string]AccountBalancePayload),
+		acctBalancesReceived:  make(map[string]time.Time),
 		acctPositionsReceived: make(map[string]time.Time),
 		entryReceipts:         make(map[string]*entryReceiptState),
+		exitReceipts:          make(map[string]*exitReceiptState),
 		acctPositions:         make(map[string][]OpenPosition),
 		barsSubscribe: BarsSubscribePayload{
 			Symbol:     defaultAutoBarsSymbol,
@@ -840,6 +873,10 @@ func NewTCPServer(logger *slog.Logger) *TCPServer {
 			BarsBack:   defaultAutoBarsBack,
 		},
 		logger: logger,
+		// Real account (2026-11-29, review P2-1): the seq is seeded PER PROCESS
+		// from the clock, so a restarted bot never sends a lower seq than the
+		// process before it, and the first (possibly empty) set is never seq 0.
+		realAuth: realAuthState{seq: realAuthSeqSeed()},
 	}
 }
 
@@ -879,6 +916,22 @@ func (s *TCPServer) AccountStateFor(account string) (AccountBalancePayload, bool
 	}
 	p, ok := s.acctBalances[account]
 	return p, ok
+}
+
+// AccountStateReceivedFor is AccountStateFor plus the frame's LOCAL receipt
+// time, read under the same lock (real account 2026-11-29, review P3-8). A
+// balance seeded without a time reads the zero time (= not fresh).
+func (s *TCPServer) AccountStateReceivedFor(account string) (AccountBalancePayload, time.Time, bool) {
+	s.acctMu.RLock()
+	defer s.acctMu.RUnlock()
+	if account == "" || s.acctBalances == nil {
+		return AccountBalancePayload{}, time.Time{}, false
+	}
+	p, ok := s.acctBalances[account]
+	if !ok {
+		return AccountBalancePayload{}, time.Time{}, false
+	}
+	return p, s.acctBalancesReceived[account], true
 }
 
 // PositionsFor returns the latest open-position snapshot for an account and
@@ -1428,16 +1481,7 @@ func (s *TCPServer) SendSignal(payload SignalPayload) error {
 // Unlike SendSignal it is NOT queued — a close is an immediate command; if no
 // client is connected it errors so the caller can report it.
 func (s *TCPServer) SendClosePosition(payload ClosePositionPayload) error {
-	c := s.connectedAuthed()
-	if c == nil {
-		return fmt.Errorf("ninjatrader/tcp: no NT client connected")
-	}
-	payload.Seq = s.assignSeqRegister(payload.TraderID, payload.Account, payload.SignalID) // A2 (G1)
-	s.writeMu.Lock()
-	_ = c.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	err := WriteFrame(c, FrameClosePosition, payload)
-	s.writeMu.Unlock()
-	return err
+	return s.SendClosePositionIf(payload, nil)
 }
 
 // SendMoveStop asks the AddOn to move a resting stop to a new price without
@@ -1460,16 +1504,7 @@ func (s *TCPServer) SendMoveStop(payload MoveStopPayload) error {
 // resting limit entry and/or its bracket legs. Immediate command.
 // SendPlaceProtectiveStop puts a standalone protective stop on the wire (D5).
 func (s *TCPServer) SendPlaceProtectiveStop(payload PlaceProtectiveStopPayload) error {
-	c := s.connectedAuthed()
-	if c == nil {
-		return fmt.Errorf("ninjatrader/tcp: no NT client connected")
-	}
-	payload.Seq = s.assignSeqRegister(payload.TraderID, payload.Account, payload.SignalID)
-	s.writeMu.Lock()
-	_ = c.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	err := WriteFrame(c, FramePlaceProtectiveStop, payload)
-	s.writeMu.Unlock()
-	return err
+	return s.SendPlaceProtectiveStopIf(payload, nil)
 }
 
 func (s *TCPServer) SendCancelOrder(payload CancelOrderPayload) error {
@@ -1649,6 +1684,7 @@ func (s *TCPServer) SeedPositionsForTestAt(account string, ps []OpenPosition, re
 	if s.acctPositionsReceived == nil {
 		s.acctPositionsReceived = make(map[string]time.Time)
 	}
+	s.notePositionLevelsLocked(account, ps, receivedAt)
 	s.acctPositions[account] = ps
 	s.acctPositionsReceived[account] = receivedAt
 	s.acctMu.Unlock()
@@ -1657,11 +1693,21 @@ func (s *TCPServer) SeedPositionsForTestAt(account string, ps []OpenPosition, re
 // SeedAccountBalanceForTest injects a per-account balance snapshot (normally set
 // by account_balance frames). Tests only.
 func (s *TCPServer) SeedAccountBalanceForTest(account string, p AccountBalancePayload) {
+	s.SeedAccountBalanceForTestAt(account, p, time.Now())
+}
+
+// SeedAccountBalanceForTestAt is the seamed twin: the receipt instant is
+// passed IN. Tests only.
+func (s *TCPServer) SeedAccountBalanceForTestAt(account string, p AccountBalancePayload, receivedAt time.Time) {
 	s.acctMu.Lock()
 	if s.acctBalances == nil {
 		s.acctBalances = make(map[string]AccountBalancePayload)
 	}
+	if s.acctBalancesReceived == nil {
+		s.acctBalancesReceived = make(map[string]time.Time)
+	}
 	s.acctBalances[account] = p
+	s.acctBalancesReceived[account] = receivedAt
 	s.acctMu.Unlock()
 }
 
@@ -1745,6 +1791,7 @@ func (s *TCPServer) acceptLoop(ctx context.Context) {
 			continue
 		}
 		s.conn = c
+		s.hbLink = newHeartbeatLink()
 		s.lastAckTime = time.Now()
 		s.lastFrameUnixMs.Store(time.Now().UnixMilli()) // B11: a fresh conn restarts the read-idle clock
 		s.beginConnectionRecord(c, acceptAt)            // W-ONE-BUTTON M2 site 7 (lock order connMu → maint.mu)
@@ -1769,6 +1816,11 @@ func (s *TCPServer) sendPostAccept(c net.Conn) {
 	// A3 (G2) — declare the bound-account allowlist BEFORE flushing any queued
 	// signals, so the AddOn's allowlist is established before it can execute one.
 	s.sendAccountAllowlist(c)
+	// Real account (2026-11-29) — the owner-confirmed real account set, right
+	// AFTER the allow-list (the AddOn checks both) and BEFORE the flush. Sent
+	// on every connect, even empty: an AddOn restart starts with no real
+	// account and only this re-send gives the confirmation back.
+	s.sendRealAccountAuth(c)
 	// W-ONE-BUTTON M2 site 7 — a held installation tells the AddOn BEFORE
 	// the flush (which itself drops queued entries while held).
 	s.pushMaintenance(c, time.Now())
@@ -2237,6 +2289,7 @@ func (s *TCPServer) authenticateKeyHello(ctx context.Context, c net.Conn, env En
 		return false
 	}
 	s.conn = c
+	s.hbLink = newHeartbeatLink()
 	s.pendingConn = nil
 	s.lastAckTime = time.Now()
 	s.lastFrameUnixMs.Store(time.Now().UnixMilli()) // the alive clock starts at auth
@@ -2430,6 +2483,16 @@ func (s *TCPServer) readLoop(ctx context.Context, c net.Conn, pending bool) {
 				return
 			}
 
+		case FrameRealAccountAuthAck:
+			// Real account (2026-11-29) — the AddOn acks the set it now holds.
+			var p RealAccountAuthAckPayload
+			if err := json.Unmarshal(env.Payload, &p); err != nil {
+				s.logger.Warn("tcp_server: bad real_account_auth_ack payload", "err", err)
+				continue
+			}
+			ok := s.recordRealAuthAck(c, p)
+			s.logger.Info("tcp_server: real_account_auth_ack", "seq", p.Seq, "accounts", p.Accounts, "current", ok)
+
 		case FrameMaintenanceAck:
 			// W-ONE-BUTTON M2 site 7 — recorded on THIS connection's record only.
 			var p MaintenanceAckPayload
@@ -2497,6 +2560,11 @@ func (s *TCPServer) readLoop(ctx context.Context, c net.Conn, pending bool) {
 			if oup.CancelReport && !CancelReportRegimeOn() {
 				continue
 			}
+			// look-twice A — the exit fence, before anything downstream can
+			// act on this frame. The AddOn writes order_update, then the
+			// order_snapshot without the filled leg, so the fence is up before
+			// the stop-less book can be read.
+			s.noteExitOrderUpdate(oup)
 			// W117 F2 — enqueue to the owner's worker (stamped with the
 			// snapshot watermark for the post-change book gate, R4).
 			if s.enqueueOrdered(subKey(oup.Symbol, oup.Account), orderedItem{kind: orderedOrder, order: oup, snapAt: s.snapSeqFor(oup.Account)}) {
@@ -2526,7 +2594,7 @@ func (s *TCPServer) readLoop(ctx context.Context, c net.Conn, pending bool) {
 				continue
 			}
 			if s.orderSnaps != nil {
-				s.orderSnaps.PutAt(p, time.Now())
+				s.orderSnaps.putFrom(p, s.ReceiptNow(), c)
 			}
 			// W117 F2 — R4 watermark: every order_snapshot advances the
 			// counter the ordered workers wait on before applying the
@@ -2553,6 +2621,8 @@ func (s *TCPServer) readLoop(ctx context.Context, c net.Conn, pending bool) {
 			var ack AckPayload
 			if err := json.Unmarshal(env.Payload, &ack); err == nil && ack.Seq != 0 {
 				_ = s.verifyInbound("ack", ack.Seq, ack.TraderID, ack.Account, ack.SignalID, "")
+			} else if err == nil && ack.Acks == "heartbeat" {
+				s.noteHeartbeatAck(c) // look-twice B rule 4
 			}
 
 		case FrameHeartbeat:
@@ -2717,6 +2787,10 @@ func (s *TCPServer) readLoop(ctx context.Context, c net.Conn, pending bool) {
 				s.acctBalances = make(map[string]AccountBalancePayload)
 			}
 			s.acctBalances[p.Account] = p
+			if s.acctBalancesReceived == nil {
+				s.acctBalancesReceived = make(map[string]time.Time)
+			}
+			s.acctBalancesReceived[p.Account] = time.Now()
 			s.acctMu.Unlock()
 			// Update current account if it changed
 			s.accountsListMu.Lock()
@@ -2779,6 +2853,9 @@ func (s *TCPServer) readLoop(ctx context.Context, c net.Conn, pending bool) {
 				s.logger.Warn("tcp_server: bad position_close payload", "err", err)
 				continue
 			}
+			// look-twice A — the exit fence BEFORE the identity check: a close we
+			// refuse to record is still a fill the broker made.
+			s.noteExitClose(p)
 			// A2 (G1) — verify the echoed identity; a mismatch freezes the trader and
 			// the close is NOT recorded (never record a close for the wrong originator).
 			if !s.verifyInbound("position_close", p.Seq, p.TraderID, p.Account, p.SignalID, "") {
@@ -2814,13 +2891,16 @@ func (s *TCPServer) readLoop(ctx context.Context, c net.Conn, pending bool) {
 			if s.acctPositionsReceived == nil {
 				s.acctPositionsReceived = make(map[string]time.Time)
 			}
+			receivedAt := s.ReceiptNow()
+			s.notePositionLevelsLocked(p.Account, p.Positions, receivedAt) // look-twice: before the stamp below moves
 			s.acctPositions[p.Account] = p.Positions
 			// W117 F-1 (CTO P0) — stamp the receipt clock HERE, on the
 			// production receive path. Only the test seeder stamped it, so
 			// in production the clock stayed 0001-01-01 forever and every
 			// snapshot after the first entry receipt was refused as stale.
-			s.acctPositionsReceived[p.Account] = time.Now()
+			s.acctPositionsReceived[p.Account] = receivedAt
 			s.acctMu.Unlock()
+			s.notePositionsOnLink(c, p.Account) // look-twice B
 			// m433 — persist the last frame (nil hook = no store wired). Outside
 			// the lock: the hook does a DB write. p.Positions is local to this
 			// readLoop iteration.
@@ -2921,17 +3001,14 @@ func (s *TCPServer) heartbeatLoop(ctx context.Context, c net.Conn) {
 				return
 			}
 			since := time.Since(s.lastAckTime)
+			link := s.hbLink
 			s.connMu.Unlock()
 			if since > TCPHeartbeatAckTimeout {
 				s.logger.Warn("tcp_server: heartbeat ack timeout, closing", "since", since)
 				s.closeConn()
 				return
 			}
-			s.writeMu.Lock()
-			_ = c.SetWriteDeadline(time.Now().Add(5 * time.Second))
-			err := WriteFrame(c, FrameHeartbeat, HeartbeatPayload{})
-			s.writeMu.Unlock()
-			if err != nil {
+			if _, err := s.writeHeartbeat(c, link); err != nil {
 				s.logger.Warn("tcp_server: write heartbeat", "err", err)
 				s.closeConn()
 				return
@@ -3147,6 +3224,20 @@ func (s *TCPServer) PendingAttemptedCount() int {
 func (s *TCPServer) closeConn() {
 	s.connMu.Lock()
 	defer s.connMu.Unlock()
+	s.closeConnLocked()
+}
+
+// closeConnIf closes c only while it is still the published connection.
+func (s *TCPServer) closeConnIf(c net.Conn) {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	if c != nil && s.conn == c {
+		s.closeConnLocked()
+	}
+}
+
+// closeConnLocked: connMu held.
+func (s *TCPServer) closeConnLocked() {
 	if s.conn != nil {
 		_ = s.conn.Close()
 		s.conn = nil
@@ -3166,6 +3257,9 @@ func (s *TCPServer) closeConn() {
 	// older AddOn. Fail closed: until the new connection proves itself,
 	// FarSideBuildID() reads "".
 	s.farSideBuild.Store("")
+	// Real account (2026-11-29) — the ack belongs to THIS connection's AddOn;
+	// the next one starts with an empty set and must ack again.
+	s.retireRealAuthAckLocked()
 	// P0 feed freshness — the broker mode is session-scoped: a disconnect
 	// retires the old session's "delayed"/"realtime" evidence. The next
 	// session must re-report its mode; an old client's feed_status cannot

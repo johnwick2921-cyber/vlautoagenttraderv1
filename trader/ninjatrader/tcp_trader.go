@@ -47,6 +47,16 @@ type TCPTrader struct {
 	// StartCloseSync (which already receives it). Empty until then.
 	traderID string
 
+	// Real account (2026-11-29, real_account_gate.go): the strategy-side
+	// precondition check for a real entry and the owner notice for a refused
+	// one. nil policy = every real entry refused (fail closed). Guarded by mu.
+	realPolicy      RealEntryPolicy
+	realRefusalSink func(account, what, reason string)
+	// realCalendarSink (final review P3-5): the notice for a CME-calendar
+	// refusal (RealCalendarRefusal) — by design, not an incident: log + at most
+	// one P2 per CT day, never the P0 refusal sink. Guarded by mu.
+	realCalendarSink func(account, what, reason string)
+
 	mu       sync.Mutex
 	stopLoss map[string]float64 // key: "<symbol>:<side>"
 	// stopLossOwner (m440, N1) names the signal id whose position/order the
@@ -170,6 +180,11 @@ type TCPTrader struct {
 	// genuinely untracked position becomes trackable (and its later close
 	// records real P&L instead of being dropped). Reconcile goroutine only.
 	untrackedSince map[string]int64
+
+	// ownReverses (look-twice C) — positions our own close is proven to have
+	// opened, waiting for the reconcile to materialize their row. own_reverse.go.
+	ownReverseMu sync.Mutex
+	ownReverses  []OwnReverse
 
 	// Plan 4 Stage 4 — reference to the parent AutoTrader (optional).
 	// Used to notify the AutoTrader when the first account_balance frame arrives.
@@ -697,8 +712,11 @@ func (t *TCPTrader) placeEntryWith(symbol, side string, quantity float64, own *e
 	if tradeAcct == "" {
 		return nil, fmt.Errorf("ninjatrader/tcp: refusing %s entry on %s — trader has no bound account (select an account first); NOT falling back to the shared active account", side, symbol)
 	}
-	if !t.isAccountTradeable(tradeAcct) {
-		return nil, fmt.Errorf("ninjatrader/tcp: refusing %s entry — account %q is not tradeable (not on allow-list / not SIM)", side, tradeAcct)
+	// REAL ACCOUNT (2026-11-29): SIM + allow-list exactly as before, OR the
+	// owner-confirmed real account with every entry condition met
+	// (real_account_gate.go entryAccountOK).
+	if err := t.entryAccountOK(tradeAcct, side+" entry on "+symbol, quantity); err != nil {
+		return nil, err
 	}
 	// W-ONE-BUTTON M2 site 4 — maintenance permit, before B3 (a refusal must
 	// not consume the dedupe slot) and before any pending/lastEntrySignalID
@@ -845,8 +863,10 @@ func (t *TCPTrader) placeLimitEntry(symbol, side string, quantity float64, limit
 	if tradeAcct == "" {
 		return "", fmt.Errorf("ninjatrader/tcp: refusing armed %s entry on %s — trader has no bound account", side, symbol)
 	}
-	if !t.isAccountTradeable(tradeAcct) {
-		return "", fmt.Errorf("ninjatrader/tcp: refusing armed %s entry — account %q is not tradeable (not on allow-list / not SIM)", side, tradeAcct)
+	// REAL ACCOUNT (2026-11-29): entryAccountOK — SIM as before, or the
+	// confirmed real account with every entry condition met.
+	if err := t.entryAccountOK(tradeAcct, "armed "+side+" entry on "+symbol, quantity); err != nil {
+		return "", err
 	}
 	// W-ONE-BUTTON M2 site 4 — maintenance permit, before B3 and before
 	// beforeSend (ledger.BeginPlacement); held across SendSignal.
@@ -1005,8 +1025,10 @@ func (t *TCPTrader) placeStopEntry(symbol, side string, quantity float64, stopPx
 	if tradeAcct == "" {
 		return "", fmt.Errorf("ninjatrader/tcp: refusing stop-entry %s on %s — trader has no bound account", side, symbol)
 	}
-	if !t.isAccountTradeable(tradeAcct) {
-		return "", fmt.Errorf("ninjatrader/tcp: refusing stop-entry %s — account %q is not tradeable (not on allow-list / not SIM)", side, tradeAcct)
+	// REAL ACCOUNT (2026-11-29): entryAccountOK — SIM as before, or the
+	// confirmed real account with every entry condition met.
+	if err := t.entryAccountOK(tradeAcct, "stop-entry "+side+" on "+symbol, quantity); err != nil {
+		return "", err
 	}
 	// W-ONE-BUTTON M2 site 4 — maintenance permit, before B3 and before
 	// beforeSend; held across SendSignal.
@@ -1699,7 +1721,7 @@ func (t *TCPTrader) CloseWithLimit(symbol string, side string, quantity float64,
 	return t.sendCloseAt(side, quantity, limitPrice)
 }
 
-func (t *TCPTrader) sendCloseAt(side string, quantity float64, limitPrice float64) (map[string]interface{}, error) {
+func (t *TCPTrader) sendCloseAtIf(side string, quantity float64, limitPrice float64, guard func() error) (map[string]interface{}, error) {
 	// Clear the entry correlation so the close-path order poll does NOT match the
 	// lingering entry fill (which would record exit≈entry, PnL≈0). The real exit
 	// is recorded by close-sync off the position_close frame.
@@ -1717,7 +1739,7 @@ func (t *TCPTrader) sendCloseAt(side string, quantity float64, limitPrice float6
 		Account:    t.boundAccount, // A2 (G1) — identity stamp
 		TraderID:   tid,
 	}
-	if err := t.server.SendClosePosition(payload); err != nil {
+	if err := t.server.SendClosePositionIf(payload, guard); err != nil {
 		return nil, fmt.Errorf("ninjatrader/tcp: send close: %w", err)
 	}
 	return map[string]interface{}{
@@ -1739,7 +1761,7 @@ func (t *TCPTrader) SetMarginMode(symbol string, isCrossMargin bool) error {
 	return nil // n/a for futures
 }
 
-// PlaceProtectiveStop places a STANDALONE protective stop for a position the
+// PlaceProtectiveStopIf places a STANDALONE protective stop for a position the
 // broker is holding with no protection (D5, 2026-09-07).
 //
 // NOTE FOR THE NEXT READER: SetStopLoss below is NOT this. It writes a price
@@ -1748,7 +1770,9 @@ func (t *TCPTrader) SetMarginMode(symbol string, isCrossMargin bool) error {
 // place a protective stop for an already-open position at all, which is part of
 // why position 592 stayed naked for 8h19m: nothing was watching, and nothing
 // could have fixed it if it had been.
-func (t *TCPTrader) PlaceProtectiveStop(symbol, positionSide string, quantity int, stopPrice float64, signalID, reason string) error {
+//
+// guard (look-twice; nil = always) is asked immediately before the frame is written.
+func (t *TCPTrader) PlaceProtectiveStopIf(symbol, positionSide string, quantity int, stopPrice float64, signalID, reason string, guard func() error) error {
 	// CAPABILITY HANDSHAKE. An older AddOn has no handler for this frame. Rather
 	// than send into the dark and log a placement that never happened (class 81),
 	// refuse and name the build.
@@ -1766,8 +1790,11 @@ func (t *TCPTrader) PlaceProtectiveStop(symbol, positionSide string, quantity in
 	if tradeAcct == "" {
 		return fmt.Errorf("ninjatrader/tcp: refusing protective-stop %s on %s — trader has no bound account", positionSide, symbol)
 	}
-	if !t.isAccountTradeable(tradeAcct) {
-		return fmt.Errorf("ninjatrader/tcp: refusing protective-stop %s — account %q is not tradeable (not on allow-list / not SIM)", positionSide, tradeAcct)
+	// REAL ACCOUNT (2026-11-29): exitAccountOK — SIM as before, or this
+	// trader's confirmed real account while NT8 shows it NOT flat. The kill
+	// switch and the limits never block an exit.
+	if err := t.exitAccountOK(tradeAcct, "protective-stop "+positionSide+" on "+symbol, symbol, positionSide, quantity); err != nil {
+		return err
 	}
 	if quantity <= 0 || stopPrice <= 0 {
 		return fmt.Errorf("ninjatrader/tcp: refusing protective-stop %s %s — qty=%d stop=%.2f; a protective order is never sized or priced from a zero", positionSide, symbol, quantity, stopPrice)
@@ -1780,7 +1807,7 @@ func (t *TCPTrader) PlaceProtectiveStop(symbol, positionSide string, quantity in
 	if werr != nil {
 		return fmt.Errorf("ninjatrader/tcp: refusing protective-stop %s %s stop=%.2f: %w", positionSide, symbol, stopPrice, werr)
 	}
-	return t.server.SendPlaceProtectiveStop(ntwire.PlaceProtectiveStopPayload{
+	return t.server.SendPlaceProtectiveStopIf(ntwire.PlaceProtectiveStopPayload{
 		Symbol:       symbol,
 		SignalID:     signalID,
 		PositionSide: upperSideStr(positionSide),
@@ -1790,7 +1817,7 @@ func (t *TCPTrader) PlaceProtectiveStop(symbol, positionSide string, quantity in
 		Timestamp:    time.Now().UTC().Format(time.RFC3339),
 		Account:      tradeAcct,
 		TraderID:     t.traderID,
-	})
+	}, guard)
 }
 
 func (t *TCPTrader) SetStopLoss(symbol, positionSide string, quantity, stopPrice float64) error {

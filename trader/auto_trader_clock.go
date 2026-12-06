@@ -1,7 +1,9 @@
 package trader
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -462,21 +464,32 @@ func (at *AutoTrader) enforceEODFlat() bool {
 }
 
 func (at *AutoTrader) enforceEODFlatAt(now time.Time) bool {
-	if (!at.dayPlanEnabled() && !at.mentorEnabled()) || at.store == nil || at.trader == nil {
+	if at.store == nil || at.trader == nil {
 		return false
 	}
 	// PEP MODE: the session registry flats at 14:45 CT; pep's flat is its own
-	// setting (15:00 CT) and runs in pepFlatBeat. A pep trader is never flattened
-	// early here, whatever else its strategy carries.
+	// setting (15:00 CT, pulled in to early close − margin) and runs in
+	// pepFlatBeat. A pep trader is never flattened here, whatever else its
+	// strategy carries.
 	if at.pepEnabled() {
 		return false
 	}
-	reg := at.sessionRegistry(now)
-	flat := "" // resolved wall-clock, for the log only
 	// m471 L1-1: on a SHORTENED day the flat is (early close − margin) on every
 	// session and every path, independent of the registry — the market halts at
 	// the close minute itself, and a flat sent then rides the holiday weekend.
 	ecFlat, ecDue := earlyCloseFlatDue(now)
+	if !at.dayPlanEnabled() && !at.mentorEnabled() {
+		// integ P3-4 (2026-11-29): a plain AI trader has no session flat, but
+		// nothing it holds may ride a SHORTENED day's halt either (Good Friday
+		// 2026 halts 08:15 into a three-day weekend; every 12:00 holiday halts
+		// until 17:00). Only the early-close flat applies to it — exits only,
+		// never an entry gate. EARLY_CLOSE_FLAT_ALL=off restores the old scope.
+		if !ecDue || !earlyCloseFlatAll() {
+			return false
+		}
+	}
+	reg := at.sessionRegistry(now)
+	flat := "" // resolved wall-clock, for the log only
 	if ecDue {
 		flat = fmt.Sprintf("%s CT (early close − %dm)", ecFlat, earlyCloseFlatMarginMin)
 	} else if sess, ok := reg.ActiveSession(now); ok {
@@ -694,7 +707,7 @@ func (at *AutoTrader) flattenPositionAt(p *store.TraderPosition, tag string, now
 	// the resting -lx).
 	if why := at.limitExitBlockedByBook(p.Symbol, now); why != "" {
 		at.logWarnf("%s: %s — closing %s %s at MARKET, NOT a second whole-position limit exit", tag, why, p.Symbol, side)
-		at.marketExitLocked(p, tag, now)
+		_ = at.marketExitLocked(p, tag, now, nil)
 		return
 	}
 	res, err := lc.CloseWithLimit(p.Symbol, side, 0, limit)
@@ -870,9 +883,13 @@ func (at *AutoTrader) repeatFlattenLocked(pending *pendingLimitFlatten, tag stri
 // NT8's Flatten also cancels the resting -lx. On a send failure the record stays
 // so the next caller retries. Caller holds limitFlattenMu.
 func (at *AutoTrader) escalateLimitFlattenLocked(pending *pendingLimitFlatten, tag string, now time.Time) bool {
+	return at.escalateLimitFlattenIfLocked(pending, tag, now, nil) == nil
+}
+
+func (at *AutoTrader) escalateLimitFlattenIfLocked(pending *pendingLimitFlatten, tag string, now time.Time, guard func() error) error {
 	p := pending.position
-	if !at.sendMarketClose(p.Symbol, flattenSide(&p), tag) {
-		return false
+	if err := at.sendMarketCloseIf(p.Symbol, flattenSide(&p), tag, guard); err != nil {
+		return err
 	}
 	_ = at.trader.CancelStopOrders(p.Symbol)
 	pending.marketSentAt = now
@@ -880,30 +897,55 @@ func (at *AutoTrader) escalateLimitFlattenLocked(pending *pendingLimitFlatten, t
 	if pending.timer != nil {
 		pending.timer.Stop()
 	}
-	return true
+	return nil
 }
 
 // sendMarketClose is the one market close: CloseLong/CloseShort with 0 = all.
 func (at *AutoTrader) sendMarketClose(symbol, side, tag string) bool {
+	return at.sendMarketCloseIf(symbol, side, tag, nil) == nil
+}
+
+// sendMarketCloseIf is sendMarketClose behind a guard (nil = always), asked
+// immediately before the close frame is written; ntwire.ErrSendWithheld = not sent.
+func (at *AutoTrader) sendMarketCloseIf(symbol, side, tag string, guard func() error) error {
+	g, guarded := at.trader.(interface {
+		CloseAllIf(side string, guard func() error) error
+	})
 	var e error
-	if side == "LONG" {
-		_, e = at.trader.CloseLong(symbol, 0) // 0 = close all
-	} else {
-		_, e = at.trader.CloseShort(symbol, 0)
+	switch {
+	case guard != nil && guarded:
+		if side == "LONG" {
+			e = g.CloseAllIf("long", guard)
+		} else {
+			e = g.CloseAllIf("short", guard)
+		}
+	default:
+		if guard != nil { // a broker with no guarded close: ask just before
+			if e = guard(); e != nil {
+				break
+			}
+		}
+		if side == "LONG" {
+			_, e = at.trader.CloseLong(symbol, 0) // 0 = close all
+		} else {
+			_, e = at.trader.CloseShort(symbol, 0)
+		}
 	}
-	if e != nil {
+	if e != nil && !errors.Is(e, ntwire.ErrSendWithheld) {
 		at.logErrorf("%s: close %s %s failed: %v", tag, symbol, side, e)
-		return false
 	}
-	return true
+	return e
 }
 
 // flattenPositionAtMarket is the EMERGENCY close (m471 L2-2): always a market
 // close plus bracket cancel, whatever EOD_FLAT_LIMIT_TICKS says, through the
 // same in-flight record as flattenPosition. A resting limit exit for the same
 // (account, symbol, side) is escalated rather than stacked; a market close sent
-// inside exitInFlightHold is not re-sent.
-func (at *AutoTrader) flattenPositionAtMarket(p *store.TraderPosition, tag string, now time.Time) {
+// inside exitInFlightHold is not re-sent. It returns what happened on the wire,
+// so an alert never claims a close that was not sent. guard (look twice; nil =
+// always) is asked after the wait for limitFlattenMu, as the last step before a
+// close frame is written.
+func (at *AutoTrader) flattenPositionAtMarket(p *store.TraderPosition, tag string, now time.Time, guard func() error) marketFlatOutcome {
 	position := *p
 	p = &position
 	at.limitFlattenMu.Lock()
@@ -912,21 +954,40 @@ func (at *AutoTrader) flattenPositionAtMarket(p *store.TraderPosition, tag strin
 		if !pending.marketSentAt.IsZero() {
 			at.logWarnf("%s: market close for %s %s already in flight (sent %s ago by %s) — NOT re-sent this pass",
 				tag, p.Symbol, flattenSide(p), now.Sub(pending.marketSentAt).Round(time.Second), pending.tag)
-			return
+			return marketFlatInFlight
 		}
 		at.logWarnf("%s: limit exit %s for %s %s is resting — escalating it to the market close now",
 			tag, shortID(pending.closeSignalID), p.Symbol, flattenSide(p))
-		at.escalateLimitFlattenLocked(pending, tag, now)
-		return
+		return marketFlatOutcomeOf(at.escalateLimitFlattenIfLocked(pending, tag, now, guard))
 	}
-	at.marketExitLocked(p, tag, now)
+	return marketFlatOutcomeOf(at.marketExitLocked(p, tag, now, guard))
+}
+
+// marketFlatOutcome is what flattenPositionAtMarket put on the wire.
+type marketFlatOutcome int
+
+const (
+	marketFlatFailed   marketFlatOutcome = iota // the close frame was NOT written
+	marketFlatSent                              // written now (sent is not filled)
+	marketFlatInFlight                          // an earlier market close still stands; nothing written now
+	marketFlatWithheld                          // the guard said no; nothing written
+)
+
+func marketFlatOutcomeOf(err error) marketFlatOutcome {
+	switch {
+	case err == nil:
+		return marketFlatSent
+	case errors.Is(err, ntwire.ErrSendWithheld):
+		return marketFlatWithheld
+	}
+	return marketFlatFailed
 }
 
 // marketExitLocked sends a fresh market close plus bracket cancel and records it
 // in flight (held for exitInFlightHold). Caller holds limitFlattenMu.
-func (at *AutoTrader) marketExitLocked(p *store.TraderPosition, tag string, now time.Time) {
-	if !at.sendMarketClose(p.Symbol, flattenSide(p), tag) {
-		return
+func (at *AutoTrader) marketExitLocked(p *store.TraderPosition, tag string, now time.Time, guard func() error) error {
+	if err := at.sendMarketCloseIf(p.Symbol, flattenSide(p), tag, guard); err != nil {
+		return err
 	}
 	if err := at.trader.CancelStopOrders(p.Symbol); err != nil {
 		at.logWarnf("%s: cancel bracket %s failed (non-fatal): %v", tag, p.Symbol, err)
@@ -934,6 +995,7 @@ func (at *AutoTrader) marketExitLocked(p *store.TraderPosition, tag string, now 
 	durable := p.ID > 0 && p.TraderID == at.id
 	at.registerLimitFlattenLocked(&pendingLimitFlatten{position: *p, key: flattenKeyOf(p), tag: tag,
 		after: exitInFlightHold, sentAt: now, deadline: now, marketSentAt: now}, durable)
+	return nil
 }
 
 // limitExitBlockedByBook (m471 L2 review-1) reads this trader's FRESH broker
@@ -1504,6 +1566,44 @@ func earlyCloseOfTradingDay(now time.Time) (closeMin int, hhmm string, ok bool) 
 		return 0, "", false // garbage never invents a cutoff
 	}
 	return m, early, true
+}
+
+// earlyCloseFlatAll (integ P3-4) reports whether the early-close flat covers
+// EVERY trader type (default) or, with EARLY_CLOSE_FLAT_ALL=off (also "0",
+// "false", "no"), only Day-Plan and mentor traders as before 2026-11-29.
+func earlyCloseFlatAll() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("EARLY_CLOSE_FLAT_ALL"))) {
+	case "off", "0", "false", "no":
+		return false
+	}
+	return true
+}
+
+// earlyCloseEntryBlockedAt (final review P2-1, 2026-11-29) is the ENTRY half of
+// the every-trader early-close flat (integ P3-4): from mentorEarlyCloseLeadMin
+// minutes before a shortened day's close through the close, no NEW entry on the
+// decision and agent paths. Without it a plain AI trader — which has no Day Plan
+// last-entry and no mentor cutoff — was flattened at close − 5m and could open
+// again on the next decision, into the halt (12:00 holidays) or across Good
+// Friday 2026's 08:15 halt into a three-day weekend. The lead is the mentor's
+// (15m), which exceeds the flat margin, so nothing opens only to be flattened.
+// Exits never cross the admission chain; an ordinary day has no early close, so
+// it is inert there; EARLY_CLOSE_FLAT_ALL=off makes it inert everywhere (the
+// pre-2026-11-29 behaviour).
+func earlyCloseEntryBlockedAt(now time.Time) (string, bool) {
+	if !earlyCloseFlatAll() {
+		return "", false
+	}
+	closeMin, early, ok := earlyCloseOfTradingDay(now)
+	if !ok {
+		return "", false
+	}
+	cut := closeMin - mentorEarlyCloseLeadMin
+	if ctMinutesNow(now) < cut {
+		return "", false
+	}
+	return fmt.Sprintf("past %02d:%02d CT (shortened day: CME early close %s CT, entries stop %dm before) — no new entries until the next reopen; exits continue",
+		cut/60, cut%60, early, mentorEarlyCloseLeadMin), true
 }
 
 // earlyCloseFlatDue reports whether now is at/after a shortened day's flat

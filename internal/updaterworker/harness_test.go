@@ -82,6 +82,8 @@ type box struct {
 	releaseRoot                    string // VL_RELEASE_DIR (the root b.relDir and the verified running release live under)
 	runningReleaseBuild            string // the build id the VERIFIED running release declares (m355 catch-up source)
 	nt8docs                        string // fake Documents/NinjaTrader 8 (bin/Custom), for the one-click AddOn seam
+	nt8Ver                         string // the NinjaTrader program version the worker reads (the nt8Version seam; boxNT8Version by default)
+	nt8VerErr                      error  // when set, the NinjaTrader version cannot be read
 
 	binName    string // the install binary basename (vl-bin or vl-bin — R5 removes the vl form)
 	relBinName string // the release dir's binary basename (defaults to binName)
@@ -96,26 +98,35 @@ type box struct {
 	lockAcquireSessions []string
 	lockReleaseCalls    int
 	lockAcquireErr      error
+	lockReleaseErr      error // round 2 (P3-5): vl-lock.sh release fails (the hold release before it succeeded)
 
 	// knobs
-	flat                         bool
-	addonConnected               bool
-	pollHook                     func()          // run at every fake-host sleep boundary (planner-wait tests)
-	driveCtx                     context.Context // non-nil overrides the drive context (cancellation pins)
-	addonBuild                   string          // what the running AddOn reports
-	manifestBuild                string          // the signed manifest's addon.build_id
-	refuseBoot                   map[string]bool
-	watchFail                    map[string]bool
-	rollbackFail                 bool
-	rollbackDistFail             bool   // RollbackTo restores binary+RELEASE, fails at dist, no kill of its own
-	addonRestoreFail             bool   // fakeHost.AddonRestore returns an error
-	noReconnect                  bool   // the AddOn never reconnects after the NT8 restart (guard #3 timeout)
-	reconnectSameSeq             bool   // the AddOn reconnects on the SAME accept_seq after restart (#5a)
-	reconnectOldBuild            bool   // the AddOn reconnects reporting the OLD build after restart (#5b)
-	noRollbackReconnect          bool   // F2: the AddOn does NOT come back after the rollback's second restart
-	addonBuildBeforeRestart      string // the build the AddOn ran before the FORWARD restart (captured at Start-Process)
-	addonRestored                bool   // fakeHost.AddonRestore ran: the OLD DLL is back in bin/Custom
-	nt8Running                   bool   // the fake NT8 process is alive (tasklist sees it)
+	flat                    bool
+	addonConnected          bool
+	pollHook                func()          // run at every fake-host sleep boundary (planner-wait tests)
+	driveCtx                context.Context // non-nil overrides the drive context (cancellation pins)
+	addonBuild              string          // what the running AddOn reports
+	manifestBuild           string          // the signed manifest's addon.build_id
+	refuseBoot              map[string]bool
+	watchFail               map[string]bool
+	rollbackFail            bool
+	rollbackDistFail        bool   // RollbackTo restores binary+RELEASE, fails at dist, no kill of its own
+	addonRestoreFail        bool   // fakeHost.AddonRestore returns an error
+	noReconnect             bool   // the AddOn never reconnects after the NT8 restart (guard #3 timeout)
+	reconnectSameSeq        bool   // the AddOn reconnects on the SAME accept_seq after restart (#5a)
+	reconnectOldBuild       bool   // the AddOn reconnects reporting the OLD build after restart (#5b)
+	noRollbackReconnect     bool   // F2: the AddOn does NOT come back after the rollback's second restart
+	addonBuildBeforeRestart string // the build the AddOn ran before the FORWARD restart (captured at Start-Process)
+	addonRestored           bool   // fakeHost.AddonRestore ran: the OLD DLL is back in bin/Custom
+	nt8Running              bool   // the fake NT8 process is alive (tasklist sees it)
+	// fix/nt8-autostart-1205: CloseMainWindow on NO NinjaTrader process fails the
+	// way the real powershell does ("You cannot call a method on a null-valued
+	// expression", exit 1) — the rollback re-restart's swallowed-error incident.
+	closeFailsWhenNotRunning bool
+	// fix/nt8-autostart-1205: optional /api/health facts (absent when nil/"").
+	healthNT8                    map[string]NT8LinkView
+	healthCMEOpen                *bool
+	healthReopens                string
 	nt8HangsOnClose              bool   // TOCTOU: CloseMainWindow does NOT exit NT8 (a dialog/hang)
 	startDoesNotBringUp          bool   // Start-Process returns success but NT8 never comes up (restart-evidence gap)
 	startDelayPolls              int    // Start-Process launches, but tasklist does not see NT8 for this many polls (delayed healthy start)
@@ -139,7 +150,8 @@ type box struct {
 	holdWriteFails               bool          // the hold write errs before anything lands
 	ackStale                     bool          // the AddOn's last ack is 20 s old
 	ackJob                       string        // the AddOn acks this job id instead of the hold's
-	addonSeq                     uint64        // the AddOn's connection accept_seq (a reconnect = a new seq)
+	addonSeq                     uint64        // the AddOn's connection accept_seq (a reconnect = a new seq; PER BOT PROCESS — kill() resets it)
+	restarts                     int           // how many times kill() relaunched the bot process
 	exe                          string        // /proc/<MainPID>/exe, when not the install's binary
 	healthRev                    string        // /api/health serves this revision instead of the running sha
 	ackLag                       time.Duration // the AddOn's last ack is this much older than the 5 s tick (age stays consistent)
@@ -148,6 +160,12 @@ type box struct {
 	echo500                      bool          // the authed endpoints answer 500 echoing the request's Authorization header
 	noCS                         bool          // the signed manifest lists no ninjascript/*.cs
 	reverifyTamper               func(*ReleaseFacts)
+
+	// round 2 (P2-1): a Windows image tasklist reports alongside NinjaTrader
+	// (NinjaTrader's own updater ntau.exe, or msiexec.exe running its MSI), and a
+	// tasklist error for any non-NinjaTrader image filter.
+	installerImage    string
+	installerProbeErr bool
 
 	// UPDATER-NT8-CLOSED knobs
 	addonDownSince time.Duration // >0: the AddOn is disconnected this long (stamped on the fake server's record); the ack is nil and the fake gate attaches its nt8_absent view
@@ -196,6 +214,10 @@ type box struct {
 	friendRestartErr    map[string]error  // name → restart error (consumed once)
 	friendBootErr       map[string]error  // name → boot check error (consumed once)
 	friendNotifications []string          // every Notify text, in order
+
+	// addonConnectedAt is when Start-Process brought the AddOn's connection up
+	// (zero: not tracked); the ack's 5 s tick never predates it.
+	addonConnectedAt time.Time
 }
 
 // rig is one worker on one box.
@@ -325,12 +347,16 @@ func newRig(t *testing.T, opts ...rigOpt) *rig {
 		binName: "vl-bin",
 		id:      Identity{PID: 4242, StartTicks: 1000}, running: boxOld,
 		flat: true, addonConnected: true, addonBuild: boxOldBuild, manifestBuild: boxOldBuild,
+		addonSeq:     1, // round 2: a connected AddOn is accept_seq >= 1 (the first connect of this bot process)
 		absentSim:    true,
 		simTradeable: true,
 		nt8Running:   true,
 		refuseBoot:   map[string]bool{}, watchFail: map[string]bool{},
 	}
 	b.data = filepath.Join(b.inst, "data")
+	// review P1-A: every job file this rig leaves behind must read under Release 1's
+	// strict reader (runs before the root's removal: cleanups run last-in first-out).
+	t.Cleanup(func() { checkRelease1ReadsJobFiles(t, b.data) })
 	// m355: the release root is configured NOW (the one resolver), so the
 	// catch-up can resolve the VERIFIED installed release the same way the
 	// worker does on the box (<VL_RELEASE_DIR>/<running revision>).
@@ -449,7 +475,24 @@ func (r *rig) newWorker() *Worker {
 		r.t.Fatal(err)
 	}
 	w.runWin = r.box.fakeRunWin
+	w.nt8Version = r.box.readNT8Version
 	return w
+}
+
+// boxNT8Version is the NinjaTrader program version a rig box runs unless a test changes it.
+const boxNT8Version = "8.1.9.1"
+
+// readNT8Version plays the NinjaTrader.Core.dll FileVersion read (the nt8Version seam).
+func (b *box) readNT8Version() (string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.nt8VerErr != nil {
+		return "", b.nt8VerErr
+	}
+	if b.nt8Ver == "" {
+		return boxNT8Version, nil
+	}
+	return b.nt8Ver, nil
 }
 
 // expectedAddonBuild is the build id the box's build step produces (m357 A:
@@ -467,7 +510,9 @@ func (b *box) expectedAddonBuild() string {
 // fakeAddonDLLText renders a fake compiled DLL whose bytes embed exactly ONE
 // build id (ASCII), the shape addonbuild.BuildIDFromDLL scans.
 func fakeAddonDLLText(id string) string {
-	return "fake AddOn DLL: type " + addonTypeName + "\nVL_BUILD_ID=\"" + id + "\"\n"
+	// A PE image with a CLR header (fakePEImage), so a placed fake build passes the
+	// placed-AddOn proof's shape check like a real compiled DLL.
+	return string(fakePEImage([]byte("fake AddOn DLL: type " + addonTypeName + "\nVL_BUILD_ID=\"" + id + "\"\n")))
 }
 
 // fakeRunWin plays powershell.exe, dotnet.exe and tasklist.exe on Linux
@@ -505,6 +550,19 @@ func (b *box) fakeRunWin(ctx context.Context, name string, args ...string) ([]by
 		return []byte("Build succeeded.\n    0 Warning(s)\n    0 Error(s)\n"), nil
 	}
 	if strings.Contains(name, "tasklist") {
+		if img := tasklistImage(args); img != "" && !strings.EqualFold(img, nt8ImageName) {
+			// round 2 (P2-1): a probe for ANOTHER image (the NT8 installer check).
+			b.mu.Lock()
+			inst, perr := b.installerImage, b.installerProbeErr
+			b.mu.Unlock()
+			if perr {
+				return nil, errors.New("fake tasklist probe error (installer image)")
+			}
+			if inst != "" && strings.EqualFold(inst, img) {
+				return []byte("\"" + inst + "\",\"777\",\"Console\",\"1\",\"9,999 K\"\r\n"), nil
+			}
+			return []byte("INFO: No tasks are running which match the specified criteria.\r\n"), nil
+		}
 		b.mu.Lock()
 		if b.startProbePersist || b.startProbeFailsLeft > 0 {
 			if b.startProbeFailsLeft > 0 {
@@ -541,6 +599,10 @@ func (b *box) fakeRunWin(ctx context.Context, name string, args ...string) ([]by
 	for _, a := range args {
 		if strings.Contains(a, "CloseMainWindow") {
 			b.mu.Lock()
+			if b.closeFailsWhenNotRunning && !b.nt8Running {
+				b.mu.Unlock()
+				return []byte("You cannot call a method on a null-valued expression."), errors.New("exit status 1")
+			}
 			if !b.nt8HangsOnClose {
 				b.nt8Running = false
 				b.addonConnected = false // the census disappears when NT8 exits
@@ -589,14 +651,21 @@ func (b *box) fakeRunWin(ctx context.Context, name string, args ...string) ([]by
 			if !b.addonRestored {
 				// FORWARD restart: remember what it was running, then bring up
 				// the NEW build on a NEW connection.
-				b.addonBuildBeforeRestart = b.addonBuild
+				target := b.manifestBuild
+				if b.catchupBuild != "" {
+					target = b.catchupBuild // catch-up rebuilds the install's own build
+				}
+				// round 2: a SECOND forward start in the same job (the ack wait's
+				// start of a crashed NinjaTrader) already runs the target build —
+				// it must not overwrite what ran before the Update (the rollback
+				// restores THAT).
+				if b.addonBuildBeforeRestart == "" || b.addonBuild != target {
+					b.addonBuildBeforeRestart = b.addonBuild
+				}
 				if !b.noReconnect {
 					b.addonConnected = true
+					b.addonConnectedAt = b.clock.Now()
 					if !b.reconnectOldBuild {
-						target := b.manifestBuild
-						if b.catchupBuild != "" {
-							target = b.catchupBuild // catch-up rebuilds the install's own build
-						}
 						b.addonBuild = target
 					}
 					if !b.reconnectSameSeq {
@@ -605,16 +674,32 @@ func (b *box) fakeRunWin(ctx context.Context, name string, args ...string) ([]by
 				}
 			} else {
 				// ROLLBACK re-restart: the OLD DLL is restored, so the AddOn
-				// comes back on the OLD build over a NEW connection.
+				// comes back on the OLD build over a NEW connection. round 2: the
+				// build a running AddOn reports changes only when NinjaTrader
+				// loads the DLL — at this start, never at the file restore.
+				if b.addonBuildBeforeRestart != "" {
+					b.addonBuild = b.addonBuildBeforeRestart
+				}
 				if !b.noRollbackReconnect && !b.reconnectSameSeq {
 					b.addonSeq++
 					b.addonConnected = true
+					b.addonConnectedAt = b.clock.Now()
 				}
 			}
 			b.mu.Unlock()
 		}
 	}
 	return []byte(""), nil
+}
+
+// tasklistImage is the image a `tasklist /FI "IMAGENAME eq <x>"` asks for, or "".
+func tasklistImage(args []string) string {
+	for _, a := range args {
+		if strings.HasPrefix(a, "IMAGENAME eq ") {
+			return strings.TrimSpace(strings.TrimPrefix(a, "IMAGENAME eq "))
+		}
+	}
+	return ""
 }
 
 // winFlag returns the argument following -<flag> (e.g. -Out, -o), or "".
@@ -845,6 +930,18 @@ func (b *box) kill(id Identity) (Identity, error) {
 	sha, _ := parseBinaryBody(b.instBinary())
 	b.running = sha
 	b.clock.Advance(6 * time.Second) // RestartSec=5 + boot
+	// round 2 (P1-1): accept_seq is PER BOT PROCESS
+	// (provider/ninjatrader/maintenance_wire.go: s.maint.seq starts at 0 in every
+	// process). The relaunched bot counts from 0 again: a running AddOn
+	// reconnects to it as accept_seq 1, a closed NinjaTrader leaves it at 0 —
+	// exactly the 2026-12-05 rollback, where the old AddOn came back as seq 1.
+	if b.addonConnected && b.addonDownSince == 0 {
+		b.addonSeq = 1
+		b.addonConnectedAt = b.clock.Now()
+	} else {
+		b.addonSeq = 0
+	}
+	b.restarts++
 	return b.id, nil
 }
 
@@ -1062,6 +1159,9 @@ func (h *fakeHost) LockRelease(session string) error {
 	h.b.mu.Lock()
 	defer h.b.mu.Unlock()
 	h.b.lockReleaseCalls++
+	if h.b.lockReleaseErr != nil {
+		return h.b.lockReleaseErr
+	}
 	if h.b.lockHolder == "" {
 		return nil // the script's no-lock no-op
 	}
@@ -1108,10 +1208,14 @@ func (h *fakeHost) AddonRestore(docsDir, backupDir, preJobBuild string) error {
 	if fail {
 		return fmt.Errorf("addon restore: fake failure")
 	}
-	// The restored DLL is the OLD one: the AddOn now reports the build it ran
-	// before the forward restart, and the next restart is the rollback's.
+	// The restored DLL is the OLD one: the next NinjaTrader start loads it (the
+	// fake's rollback Start-Process switches the reported build — round 2: a
+	// running AddOn keeps reporting the build it loaded until NT8 restarts), and
+	// the next restart is the rollback's.
 	h.b.mu.Lock()
-	h.b.addonBuild = h.b.addonBuildBeforeRestart
+	if !h.b.addonConnected && h.b.addonBuildBeforeRestart != "" {
+		h.b.addonBuild = h.b.addonBuildBeforeRestart // nothing loaded: what the folder holds
+	}
 	h.b.addonRestored = true
 	h.b.mu.Unlock()
 	return nil
@@ -1224,7 +1328,19 @@ func (b *box) serveApp(w http.ResponseWriter, r *http.Request) {
 			rev = b.healthRev
 		}
 		b.mu.Unlock()
-		json.NewEncoder(w).Encode(map[string]string{"status": "ok", "time": "x", "revision": rev})
+		body := map[string]any{"status": "ok", "time": "x", "revision": rev}
+		b.mu.Lock()
+		if b.healthNT8 != nil {
+			body["nt8"] = b.healthNT8
+		}
+		if b.healthCMEOpen != nil {
+			body["cme_open"] = *b.healthCMEOpen
+		}
+		if b.healthReopens != "" {
+			body["cme_reopens_at"] = b.healthReopens
+		}
+		b.mu.Unlock()
+		json.NewEncoder(w).Encode(body)
 	case "/api/maintenance":
 		if auth() {
 			json.NewEncoder(w).Encode(b.maintenanceView())
@@ -1250,14 +1366,20 @@ func (b *box) serveApp(w http.ResponseWriter, r *http.Request) {
 func (b *box) ack() *AckView {
 	b.mu.Lock()
 	connected, build, stale, ackJob, lag, wall, seq := b.addonConnected, b.addonBuild, b.ackStale, b.ackJob, b.ackLag, b.wallStep, b.addonSeq
-	down := b.addonDownSince
+	down, connectedAt := b.addonDownSince, b.addonConnectedAt
 	b.mu.Unlock()
 	if !connected || down > 0 {
 		return nil
 	}
 	st := store.ReadMaintenanceHold(b.data)
 	now := b.clock.Now().UTC()
-	recv := now.Truncate(5 * time.Second).Add(-lag)
+	// The 5 s tick never predates the connection it rides (a connection Start-Process
+	// just brought up has not acked before it existed); ackLag still ages it.
+	tick := now.Truncate(5 * time.Second)
+	if tick.Before(connectedAt) {
+		tick = connectedAt.UTC()
+	}
+	recv := tick.Add(-lag)
 	// wallStep shifts ONLY the rendered wall time (the thing the old code
 	// compared); AgeMs keeps measuring the monotonic age of the SAME ack.
 	a := &AckView{Received: recv.Add(wall).Format(time.RFC3339Nano), AgeMs: now.Sub(recv).Milliseconds(), BuildID: build, AcceptSeq: seq}
