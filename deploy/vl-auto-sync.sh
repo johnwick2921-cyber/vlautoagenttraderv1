@@ -107,8 +107,13 @@ PARITY_BAD="$WORK/paritybad"
 : > "$PARITY_BAD"
 while IFS= read -r f; do
   [ -z "$f" ] && continue
-  A="$(git rev-parse ":$f" 2>/dev/null || echo none)"          # staged blob
-  B="$(git rev-parse "$NEW_SHA_RESOLVED:$f" 2>/dev/null || echo none)"  # vl blob
+  # -q --verify: on a missing path print NOTHING. A bare `git rev-parse X` echoes
+  # the unresolved X to stdout before failing, so a file vl DELETED in the range
+  # compared ":f\nnone" against "<sha>:f\nnone" and always "differed" — every
+  # run from v2026.11.17.1 (17 deletions) REFUSED on a parity that was exact.
+  # Absent on both sides ("none" = "none") is parity.
+  A="$(git rev-parse -q --verify ":$f" 2>/dev/null || echo none)"          # staged blob
+  B="$(git rev-parse -q --verify "$NEW_SHA_RESOLVED:$f" 2>/dev/null || echo none)"  # vl blob
   [ "$A" = "$B" ] || echo "$f (staged=$A vl=$B)" >> "$PARITY_BAD"
 done < "$CHANGED"
 if [ -s "$PARITY_BAD" ]; then
@@ -175,8 +180,8 @@ else
       : # untouched by the sync — pre-existing partner file
     else
       # in-range: must be blob-identical to vl at the tag (HEAD is the tree-sync)
-      A="$(git rev-parse "HEAD:$f" 2>/dev/null || echo none)"
-      B="$(git rev-parse "$NEW_SHA_RESOLVED:$f" 2>/dev/null || echo none)"
+      A="$(git rev-parse -q --verify "HEAD:$f" 2>/dev/null || echo none)"
+      B="$(git rev-parse -q --verify "$NEW_SHA_RESOLVED:$f" 2>/dev/null || echo none)"
       [ "$A" = "$B" ] || echo "$f (head=$A vl=$B)" >> "$IN_RANGE"
     fi
   done <<< "$FIND_FILES"
