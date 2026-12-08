@@ -172,6 +172,13 @@ type TCPTrader struct {
 	// freeze so an in-flight fill doesn't false-freeze. Reconcile goroutine only → no lock.
 	divergeSince map[int64]int64
 
+	// entryKept (P2-D, 2026-12-07) remembers, per open-position row id, the
+	// reason reconcile last logged for KEEPING the row's entry although NT8's
+	// average differs (a partial exit, or NT8 holding another count), so the
+	// 20 s pass logs it once per reason instead of on every pass. Pruned with
+	// the open rows. Reconcile goroutine only → no lock.
+	entryKept map[int64]string
+
 	// untrackedSince tracks, per "SYMBOL|SIDE" key, the first time reconcile
 	// observed NT8 HOLDING a position for which this trader has NO open row
 	// (a manual NT8 entry, or an entry whose fill was never recorded). It
@@ -2580,4 +2587,36 @@ func (t *TCPTrader) notifyReject(signalID, brokerReason string) {
 			logger.Errorf("persist entry rejection signal=%s: %v", signalID, err)
 		}
 	}
+}
+
+// ContractFacts (CONTRACT ROLL, AddOn 2026-12-07-a) — the two sides of the
+// contract for a symbol, as this process last RECEIVED them: the bars contract
+// (the subscribed ACK) and the AddOn's order-contract report (front month, its
+// bars contract, NT8's next rollover). Plus the far-side build, so the pre-roll
+// gate can tell "an AddOn that cannot report" from "no report yet".
+func (t *TCPTrader) ContractFacts(symbol string) (bars ntwire.ContractFact, haveBars bool, order ntwire.OrderContractFact, haveOrder bool, farSideBuild string) {
+	if t == nil || t.server == nil {
+		return
+	}
+	bars, haveBars = t.server.CurrentContract(symbol)
+	order, haveOrder = t.server.OrderContract(symbol)
+	farSideBuild = t.server.FarSideBuildID()
+	return
+}
+
+// ContractEpisodeStart / EndContractEpisodes (audit-fix R4 G6): the box-level
+// episode start of a held-entries contract state, shared by every trader on
+// this server (ok=false off the wire).
+func (t *TCPTrader) ContractEpisodeStart(key string, now time.Time) (time.Time, bool) {
+	if t == nil || t.server == nil {
+		return time.Time{}, false
+	}
+	return t.server.ContractEpisodeStart(key, now), true
+}
+
+func (t *TCPTrader) EndContractEpisodes(prefix string) {
+	if t == nil || t.server == nil {
+		return
+	}
+	t.server.EndContractEpisodes(prefix)
 }
