@@ -317,6 +317,213 @@ class Program
         ResetNT8();
     }
 
+    // ---- K: CONTRACT ROLL (AddOn 2026-12-07-a) — every rebuild names its contract,
+    // and the bars follow NT8's front month. Before this wave the reconnect rebuild
+    // sent NO subscribed ACK, so Go never learned the feed had moved; and nothing
+    // moved the feed when NT8's front month did (orders resolve it at send time).
+    static string S(Dictionary<string, object> d, string k) { object v; return d != null && d.TryGetValue(k, out v) ? v as string : null; }
+    static long Lg(Dictionary<string, object> d, string k) { object v; return d != null && d.TryGetValue(k, out v) && v is long l ? l : -1; }
+    static void RollPins()
+    {
+        VLBarsSubscriptionManager.StableMsOverrideForTest = 0;
+        ResetNT8();
+        VLInstrumentLookup.FrontMonthSuffixForTest = "12-26";
+        VLInstrumentLookup.NextRollKnownForTest = true;
+        var frames = new List<(string, Dictionary<string, object>)>();
+        var logs = new List<string>();
+        var m = new VLBarsSubscriptionManager((t, p) => frames.Add((t, p)), s => logs.Add("I " + s), s => logs.Add("W " + s));
+        Func<List<Dictionary<string, object>>> acks = () => frames.Where(f => f.Item1 == "subscribed").Select(f => f.Item2).ToList();
+        SubscribeTfs(m, "MNQ", 500, "1m", "5m");
+        Check(acks().Count == 1 && S(acks()[0], "resolved_contract") == "MNQ 12-26", "K1 bars_subscribe: ONE subscribed ACK naming MNQ 12-26");
+        Check(acks().Count == 1 && S(acks()[0], "front_month") == "MNQ 12-26" && S(acks()[0], "next_contract") == "MNQ 03-27"
+              && Lg(acks()[0], "next_roll_at_ms") == 1797228000000L && S(acks()[0], "next_roll_date") == "2026-12-14",
+              "K1 the ACK carries front_month + NT8's next roll (MNQ 03-27 @ 2026-12-14)");
+        Check(m.SubscribedContract("MNQ") == "MNQ 12-26" && m.SubscribedContract("mnq") == "MNQ 12-26" && m.SubscribedContract("ES") == "",
+              "K1 SubscribedContract names the bars contract (\"\" when not subscribed)");
+        Check(m.SubscribedSymbols().Count == 1 && m.SubscribedSymbols()[0] == "MNQ", "K1 SubscribedSymbols = [MNQ] (two timeframes, one symbol)");
+
+        // K2 — the reconnect rebuild (OnConnectionReconnected — also the watchdog's and
+        // the fast guard's recreate) now sends the ACK: ONE per symbol.
+        m.OnConnectionReconnected();
+        Check(acks().Count == 2 && S(acks()[1], "resolved_contract") == "MNQ 12-26", "K2 reconnect rebuild sends ONE subscribed ACK per symbol (same contract)");
+
+        // K3 — NT8 rolls: the front month is now March. The watchdog sees it and rebuilds;
+        // the rebuild's ACK names March; bar frames name March.
+        VLInstrumentLookup.FrontMonthSuffixForTest = "03-27";
+        Advance(61_000);
+        int created = NinjaTrader.Data.BarsRequest.Created.Count;
+        m.TickForTest();
+        Check(NinjaTrader.Data.BarsRequest.Created.Count == created + 2, "K3 front month moved: the watchdog rebuilt both subscriptions");
+        Check(acks().Count == 3 && S(acks()[2], "resolved_contract") == "MNQ 03-27", "K3 the rebuild's ACK names MNQ 03-27");
+        Check(m.SubscribedContract("MNQ") == "MNQ 03-27", "K3 the bars are on MNQ 03-27");
+        Check(logs.Any(l => l.StartsWith("W ") && l.Contains("CONTRACT ROLL") && l.Contains("MNQ 12-26") && l.Contains("MNQ 03-27")), "K3 the move is WARNed with both names");
+        var req = NinjaTrader.Data.BarsRequest.Created[NinjaTrader.Data.BarsRequest.Created.Count - 1];
+        req.Bars = MakeBars(fakeNow - 120_000, fakeNow - 60_000);
+        req.FireRequest();
+        var hist = frames.LastOrDefault(f => f.Item1 == "bars_historical");
+        Check(hist.Item2 != null && S(hist.Item2, "contract") == "MNQ 03-27", "K3 bar frames after the rebuild name MNQ 03-27");
+
+        // K4 — front unchanged: the roll check does NOT rebuild, and it runs at most once a minute.
+        int acksBefore = acks().Count;
+        Advance(61_000);
+        Check(!m.CheckFrontMonthRoll(fakeNow) && acks().Count == acksBefore, "K4 front month unchanged: no rebuild, no ACK");
+        VLInstrumentLookup.FrontMonthSuffixForTest = "06-27";
+        Advance(10_000);
+        Check(!m.CheckFrontMonthRoll(fakeNow), "K4 within 60 s of the last check: not re-checked");
+        Advance(51_000);
+        Check(m.CheckFrontMonthRoll(fakeNow), "K4 a minute later the move is seen");
+        m.DisposeAll();
+
+        // K5 — NT8 cannot name a next roll: the ACK OMITS the fields (never a guess).
+        ResetNT8();
+        VLInstrumentLookup.FrontMonthSuffixForTest = "12-26";
+        VLInstrumentLookup.NextRollKnownForTest = false;
+        var f5 = new List<(string, Dictionary<string, object>)>();
+        var m5 = new VLBarsSubscriptionManager((t, p) => f5.Add((t, p)), s => { }, s => { });
+        SubscribeTfs(m5, "MNQ", 500, "1m");
+        var a5 = f5.First(f => f.Item1 == "subscribed").Item2;
+        Check(!a5.ContainsKey("next_contract") && !a5.ContainsKey("next_roll_at_ms") && S(a5, "front_month") == "MNQ 12-26", "K5 next roll unknown: fields omitted, front_month still sent");
+        m5.DisposeAll();
+        VLInstrumentLookup.NextRollKnownForTest = true;
+        VLInstrumentLookup.FrontMonthSuffixForTest = "12-26";
+
+        // K6 — audit-fix review P1 (2026-12-08): a roll rebuild must NOT carry the
+        // December dedup cursor onto the March request. The Go roll listener purges the
+        // ring on the ACK and counts on "the AddOn's post-subscribe replay" to refill it;
+        // a carried cursor dropped every March bar older than the last December bar
+        // (reviewer: Dec seed 120, March replay 121 -> EMITTED 3). A same-contract
+        // rebuild keeps the cursor (no duplicates to Go).
+        ResetNT8();
+        VLInstrumentLookup.FrontMonthSuffixForTest = "12-26";
+        var f6 = new List<(string, Dictionary<string, object>)>();
+        var m6 = new VLBarsSubscriptionManager((t, p) => f6.Add((t, p)), s => { }, s => { });
+        SubscribeTfs(m6, "MNQ", 500, "1m");
+        long t0 = fakeNow - 200 * 60_000L;
+        long[] dec = new long[120]; for (int i = 0; i < 120; i++) dec[i] = t0 + i * 60_000L;
+        var rq = NinjaTrader.Data.BarsRequest.Created[NinjaTrader.Data.BarsRequest.Created.Count - 1];
+        rq.Bars = MakeBars(dec); rq.FireRequest();
+        Func<int> lastHistCount = () => { var h = f6.LastOrDefault(f => f.Item1 == "bars_historical"); return h.Item2 == null ? 0 : ((List<object>)h.Item2["bars"]).Count; };
+        Check(lastHistCount() == 120, "K6 December seed: 120 bars emitted");
+        // same-contract rebuild: the cursor is kept — a replay of the same 120 + 1 new emits ONE
+        m6.OnConnectionReconnected();
+        long[] dec2 = new long[121]; for (int i = 0; i < 121; i++) dec2[i] = t0 + i * 60_000L;
+        rq = NinjaTrader.Data.BarsRequest.Created[NinjaTrader.Data.BarsRequest.Created.Count - 1];
+        int h6 = f6.Count(f => f.Item1 == "bars_historical");
+        rq.Bars = MakeBars(dec2); rq.FireRequest();
+        Check(f6.Count(f => f.Item1 == "bars_historical") == h6 + 1 && lastHistCount() == 1,
+              "K6 same-contract rebuild keeps the dedup cursor: replay of 120 seen + 1 new emits ONE");
+        // roll: NT8's front month is March; the watchdog rebuilds; the March replay overlaps
+        // the December times and EVERY offered March bar must reach Go.
+        VLInstrumentLookup.FrontMonthSuffixForTest = "03-27";
+        Advance(61_000);
+        m6.TickForTest();
+        Check(m6.SubscribedContract("MNQ") == "MNQ 03-27", "K6 roll rebuild: the bars are on MNQ 03-27");
+        long[] mar = new long[121]; for (int i = 0; i < 121; i++) mar[i] = t0 + (i + 2) * 60_000L;
+        rq = NinjaTrader.Data.BarsRequest.Created[NinjaTrader.Data.BarsRequest.Created.Count - 1];
+        rq.Bars = MakeBars(mar); rq.FireRequest();
+        var h6m = f6.LastOrDefault(f => f.Item1 == "bars_historical");
+        Check(h6m.Item2 != null && S(h6m.Item2, "contract") == "MNQ 03-27" && lastHistCount() == 121,
+              "K6 roll rebuild: every offered March bar is emitted (121 of 121; the December cursor is NOT carried)");
+        m6.DisposeAll();
+        VLInstrumentLookup.FrontMonthSuffixForTest = "12-26";
+
+        // K7 — audit-fix R3 F3 (2026-12-08-a): Thu 12-10, NT8 refuses its rolling name
+        // and Resolve's DATE-RULE fallback names MNQ 03-27 while NT8's own front month
+        // is still December. That is NOT a roll: no rebuild, no ACK, the bars stay on
+        // December (one WARN). The ACK names its source so Go can tell.
+        ResetNT8();
+        VLInstrumentLookup.FrontMonthSuffixForTest = "12-26";
+        VLInstrumentLookup.HowForTest = "rolling->MNQ 12-26";
+        var f7 = new List<(string, Dictionary<string, object>)>();
+        var l7 = new List<string>();
+        var m7 = new VLBarsSubscriptionManager((t, p) => f7.Add((t, p)), s => l7.Add("I " + s), s => l7.Add("W " + s));
+        SubscribeTfs(m7, "MNQ", 500, "1m");
+        Func<int> acks7 = () => f7.Count(f => f.Item1 == "subscribed");
+        Check(acks7() == 1 && S(f7.First(f => f.Item1 == "subscribed").Item2, "front_source") == "rolling->MNQ 12-26",
+              "K7 the ACK carries front_source (NT8's own front month)");
+        VLInstrumentLookup.FrontMonthSuffixForTest = "03-27";
+        VLInstrumentLookup.HowForTest = "date-rule-fallback";
+        Advance(61_000);
+        int created7 = NinjaTrader.Data.BarsRequest.Created.Count;
+        Check(!m7.CheckFrontMonthRoll(fakeNow), "K7 a DATE-RULE fallback naming MNQ 03-27 is not a roll: CheckFrontMonthRoll does not rebuild");
+        Check(NinjaTrader.Data.BarsRequest.Created.Count == created7 && acks7() == 1 && m7.SubscribedContract("MNQ") == "MNQ 12-26",
+              "K7 no rebuild, no ACK, the bars stay on MNQ 12-26");
+        Check(l7.Count(l => l.StartsWith("W ") && l.Contains("DATE-RULE FALLBACK")) == 1, "K7 said once (WARN names the fallback)");
+        Advance(61_000);
+        Check(!m7.CheckFrontMonthRoll(fakeNow) && l7.Count(l => l.Contains("DATE-RULE FALLBACK")) == 1, "K7 a minute later: still no roll, not re-said");
+        // NT8's own table now names March (Mon 12-14 ~10:30 CT): the roll happens.
+        VLInstrumentLookup.HowForTest = "rolling->MNQ 03-27";
+        Advance(61_000);
+        Check(m7.CheckFrontMonthRoll(fakeNow) && m7.SubscribedContract("MNQ") == "MNQ 03-27" && acks7() == 2
+              && S(f7.Last(f => f.Item1 == "subscribed").Item2, "front_source") == "rolling->MNQ 03-27",
+              "K7 NT8's own front month moves: rebuild, ACK names MNQ 03-27 with its source");
+        m7.DisposeAll();
+        VLInstrumentLookup.FrontMonthSuffixForTest = "12-26";
+        VLInstrumentLookup.HowForTest = "rolling->stub";
+
+        // K8 — audit-fix R4 G1 (AddOn 2026-12-08-b): Fri 12-11, Resolve's DATE-RULE
+        // fallback names MNQ 03-27 (NT8's own switch is Mon 12-14). A data-connection
+        // reconnect (OnConnectionReconnected — also the stall watchdog and the fast
+        // guard) and a Go re-subscribe (bars_subscribe) both used to re-resolve through
+        // Resolve and move the bars to March early; Go then purged its ring. Now an
+        // entry that already names a contract re-opens THAT contract (ResolveNamed)
+        // unless NT8's own table named the new one.
+        ResetNT8();
+        VLInstrumentLookup.FrontMonthSuffixForTest = "12-26";
+        VLInstrumentLookup.HowForTest = "rolling->MNQ 12-26";
+        var f8 = new List<(string, Dictionary<string, object>)>();
+        var l8 = new List<string>();
+        var m8 = new VLBarsSubscriptionManager((t, p) => f8.Add((t, p)), s => l8.Add("I " + s), s => l8.Add("W " + s));
+        SubscribeTfs(m8, "MNQ", 500, "1m", "5m");
+        Func<string> lastAck8 = () => S(f8.Last(f => f.Item1 == "subscribed").Item2, "resolved_contract");
+        Check(m8.SubscribedContract("MNQ") == "MNQ 12-26" && lastAck8() == "MNQ 12-26", "K8 subscribed on MNQ 12-26 (NT8's table)");
+        VLInstrumentLookup.FrontMonthSuffixForTest = "03-27";
+        VLInstrumentLookup.HowForTest = "date-rule-fallback";
+        int created8 = NinjaTrader.Data.BarsRequest.Created.Count;
+        m8.OnConnectionReconnected();
+        Check(NinjaTrader.Data.BarsRequest.Created.Count == created8 + 2, "K8 the reconnect rebuilt both timeframes");
+        Check(m8.SubscribedContract("MNQ") == "MNQ 12-26" && lastAck8() == "MNQ 12-26",
+              "K8 a reconnect on the DATE-RULE fallback keeps the bars on the already-named MNQ 12-26 (was: moved to MNQ 03-27 early)");
+        SubscribeTfs(m8, "MNQ", 500, "1m", "5m");
+        Check(m8.SubscribedContract("MNQ") == "MNQ 12-26" && lastAck8() == "MNQ 12-26",
+              "K8 a Go re-subscribe on the fallback keeps MNQ 12-26 too (bars_subscribe path)");
+        Check(l8.Any(l => l.StartsWith("W ") && l.Contains("DATE-RULE FALLBACK") && l.Contains("MNQ 12-26")), "K8 said (WARN names the fallback and the kept contract)");
+        // NT8's own table names March (Mon 12-14 ~10:30 CT): a reconnect now moves the bars.
+        VLInstrumentLookup.HowForTest = "rolling->MNQ 03-27";
+        m8.OnConnectionReconnected();
+        Check(m8.SubscribedContract("MNQ") == "MNQ 03-27" && lastAck8() == "MNQ 03-27", "K8 NT8's own front month: the reconnect moves the bars to MNQ 03-27");
+        m8.DisposeAll();
+
+        // K9 — audit-fix R4 G3 (AddOn 2026-12-08-b): the `subscribed` ACK goes out BEFORE
+        // the symbol's Subscribe/Request calls. NT8 runs the historical callback on its
+        // own threads; with the ACK after the loop, the new contract's replay could
+        // reach Go before the ACK naming it (Go then judged it against the old
+        // contract). The stub fires the callback inside Request — the earliest NT8 can.
+        ResetNT8();
+        VLInstrumentLookup.FrontMonthSuffixForTest = "12-26";
+        VLInstrumentLookup.HowForTest = "rolling->MNQ 12-26";
+        var f9 = new List<(string, Dictionary<string, object>)>();
+        var m9 = new VLBarsSubscriptionManager((t, p) => f9.Add((t, p)), s => { }, s => { });
+        long t9 = fakeNow - 50 * 60_000L;
+        NinjaTrader.Data.BarsRequest.FireOnRequestBarsForTest = () => MakeBars(t9, t9 + 60_000L, t9 + 120_000L);
+        SubscribeTfs(m9, "MNQ", 500, "1m", "5m");
+        int ack9 = f9.FindIndex(f => f.Item1 == "subscribed");
+        int hist9 = f9.FindIndex(f => f.Item1 == "bars_historical");
+        Check(ack9 >= 0 && hist9 > ack9, "K9 bars_subscribe: the ACK precedes the symbol's first historical replay (ack@" + ack9 + " hist@" + hist9 + ")");
+        int mark9 = f9.Count;
+        VLInstrumentLookup.FrontMonthSuffixForTest = "03-27";
+        VLInstrumentLookup.HowForTest = "rolling->MNQ 03-27";
+        m9.OnConnectionReconnected();
+        int rack9 = f9.FindIndex(mark9, f => f.Item1 == "subscribed" && S(f.Item2, "resolved_contract") == "MNQ 03-27");
+        int rhist9 = f9.FindIndex(mark9, f => f.Item1 == "bars_historical" && S(f.Item2, "contract") == "MNQ 03-27");
+        Check(rack9 >= 0 && rhist9 > rack9, "K9 roll rebuild: the ACK naming MNQ 03-27 precedes the MNQ 03-27 replay (ack@" + rack9 + " hist@" + rhist9 + ")");
+        Check(f9.Skip(mark9).Count(f => f.Item1 == "bars_historical") == 2 && m9.SubscribedContract("MNQ") == "MNQ 03-27", "K9 both timeframes replayed on MNQ 03-27");
+        NinjaTrader.Data.BarsRequest.FireOnRequestBarsForTest = null;
+        m9.DisposeAll();
+        VLInstrumentLookup.FrontMonthSuffixForTest = "12-26";
+        VLInstrumentLookup.HowForTest = "rolling->stub";
+    }
+
     static int Main()
     {
         VLBarsSubscriptionManager.ClockMs = () => fakeNow;
@@ -485,6 +692,7 @@ class Program
         // CONNECTED GATE (AddOn 2026-12-05-a) — fix/nt8-autostart-1205
         // ================================================================
         GatePins();
+        RollPins();
 
         Console.WriteLine(failures == 0 ? "ALL PASS" : failures + " FAILURE(S)");
         return failures == 0 ? 0 : 1;
